@@ -60,6 +60,22 @@ edits are not lost — diffs are cumulative, so they arrive with the next
 recorded build — but that attempt's outcome, timing and error loci are gone,
 and no later build can reconstruct them.
 
+### When a build is killed
+
+`LOOP`, `TIMEOUT` and `STUCK` summaries end with a pointer:
+
+```
+hints: isabelle-build --hints
+```
+
+which prints [proof hints](https://github.com/ott2/isabelle-watchdog/blob/main/src/isabelle_watchdog/proof_hints.md) for the usual
+reasons an Isabelle step outlasts its budget — automation searching where a
+named step would do, facts chained into `simp` that should have been applied
+with `OF`, quantifier shapes that stall `blast` — and how to tell a slow step
+from a looping one. They ship with the package, so the command works from any
+install, inside a project or not. Find the cause before raising the timeout:
+the tight budget is what turned a slow step into a named line.
+
 ## Why record a build at all
 
 A finished proof tells you where you ended up. It does not tell you how many

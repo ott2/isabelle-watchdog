@@ -674,3 +674,37 @@ def test_a_grandchild_is_not_this_builds_problem(repo):
     (repo.root / "top/ROOT").write_text("session Top = Upper +\n")
     note = build_mod.heap_note(repo.root, "Probe", [])
     assert "Upper descends" in note and "Top" not in note
+
+
+# ------------------------------------------------------------------ the hints
+#
+# Shipped inside the package so every install has them, which on its own puts
+# them in a virtualenv nobody opens -- so they are reached by command, and
+# every LOOP/TIMEOUT/STUCK summary names that command.
+
+def test_the_hints_are_the_file_the_package_ships(build_module):
+    shipped = (Path(build_mod.__file__).parent / "proof_hints.md").read_text(
+        encoding="utf-8")
+    assert build_module().proof_hints() == shipped
+    assert shipped.startswith("# Proof hints")
+
+
+def test_the_hints_need_no_project(tmp_path):
+    """Read by someone looking at a kill, possibly from outside the project:
+    `--hints` must not resolve a session, a corpus or a repository first."""
+    exe = Path(sys.executable).parent / "isabelle-build"
+    if not exe.exists():
+        pytest.skip("isabelle-build is not installed beside this interpreter")
+    out = REAL_RUN([str(exe), "--hints"], cwd=tmp_path, capture_output=True,
+                   text=True, timeout=60)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.startswith("# Proof hints"), out.stdout[:200]
+    assert not list(tmp_path.iterdir()), "--hints created something"
+
+
+def test_the_kill_pointer_names_a_command_that_exists():
+    """The pointer is printed by the watchdog and answered by
+    `isabelle-build`; if either side is renamed the line points at nothing."""
+    from isabelle_watchdog import watchdog
+    assert watchdog.HINTS_POINTER == "hints: isabelle-build --hints"
+    assert "--hints" in build_mod.__doc__

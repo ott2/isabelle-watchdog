@@ -7,7 +7,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 The Isabelle build **watchdog** and the **build-trajectory** corpus tooling it
 feeds, packaged for PyPI as `isabelle-watchdog` (import `isabelle_watchdog`).
 A tool repo: nothing here proves anything, and no Isabelle theory, paper or
-prose belongs in it.
+prose belongs in it. `proof_hints.md` is the one deliberate exception, and it
+is not one in substance: every item is about keeping a step inside the
+watchdog's budgets, which makes it the tool's guidance for its own kill
+messages — they point at it (`isabelle-build --hints`). Shipped inside the
+package because a file outside it would never reach an install, and reached
+by command because one inside it sits in a virtualenv nobody opens.
 
     src/isabelle_watchdog/     the package
         watchdog.py            process supervision       -> isabelle-watchdog
@@ -20,6 +25,7 @@ prose belongs in it.
         export.py  legacy_convert.py
         audits/                validation suite for the readers' statistics
     tests/                     pytest; conftest.py holds the fixtures
+        proof_hints.md         printed by `isabelle-build --hints`
     docs/logging-design.md     the design record the code cites by section
                                (its preamble scopes what is still true)
     docs/working-on-the-tooling.md   validating against a real project safely

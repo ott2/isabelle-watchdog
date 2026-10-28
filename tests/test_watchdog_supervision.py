@@ -109,6 +109,8 @@ def test_a_failure_records_its_head_and_loci(watchdog):
     assert rec["outcome"] == "fail"
     assert "Failed to finish proof" in rec["error_head"]
     assert rec["error_loci"] == [["thy/Probe_A.thy", "9"]]
+    # A failed proof is not a budget problem, so no pointer to budget hints.
+    assert W.HINTS_POINTER not in run.out, run
 
 
 def test_the_budgets_in_force_are_recorded(watchdog):
@@ -160,6 +162,8 @@ def test_a_slow_but_talking_child_trips_the_wall(watchdog):
     assert run.code == 124, run
     assert run.record["timeout_reason"] == "wall"
     assert "TIMEOUT" in run.out
+    # And points at the hints, which are written for exactly this reader.
+    assert run.out.index(W.HINTS_POINTER) > run.out.index("TIMEOUT"), run
 
 
 def test_three_warnings_on_one_line_is_a_loop_and_the_line_is_named(watchdog):

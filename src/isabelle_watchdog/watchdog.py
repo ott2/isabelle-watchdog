@@ -162,6 +162,10 @@ STALL_DUTY = 0.05
 CPU_SAMPLE_INTERVAL = 5.0
 CPU_WINDOW_SAMPLES = 3
 
+# Printed under every LOOP/TIMEOUT/STUCK summary.  `isabelle-build` names the
+# command because it ships beside this one in every install.
+HINTS_POINTER = "hints: isabelle-build --hints"
+
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 TIMING_RE = re.compile(
@@ -2095,6 +2099,12 @@ def _print_summary_timeout(
                   f"no output for {activity_timeout}s{loc}{batt}")
         else:
             print(f"STUCK  no output for {activity_timeout}s{loc}{batt}")
+    # Last, and one line.  The hints are written for exactly the reader of a
+    # kill -- what usually makes an Isabelle step outlast its budget, and how
+    # to tell a slow step from a looping one -- and a file shipped inside a
+    # package is otherwise somewhere in a virtualenv that nobody opens.  Not
+    # on FAIL: a proof that failed is not a budget problem.
+    print(HINTS_POINTER)
 
 
 # ---------------------------------------------------------------------------

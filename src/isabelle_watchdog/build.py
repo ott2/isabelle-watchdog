@@ -7,6 +7,7 @@
     isabelle-build --note-file notes/next.md
     isabelle-build --lint -m '...'                 # check the note, do not build
     isabelle-build --where                         # what would this build, and record where?
+    isabelle-build --hints                         # why a step outlasts its budget, and what to do
     isabelle-build --no-record                     # supervise, but record nothing
     isabelle-build -- -o quick_and_dirty           # extra isabelle arguments
 
@@ -402,6 +403,18 @@ def report_where(project: Path, session: str | None = None,
     return 0
 
 
+def proof_hints() -> str:
+    """The proof hints shipped with the package (`proof_hints.md`).
+
+    Read through `importlib.resources`, so an install -- a wheel in a
+    virtualenv, an editable checkout -- answers the same way, and nobody
+    has to know where the file landed.
+    """
+    from importlib.resources import files
+    return files(__package__).joinpath("proof_hints.md").read_text(
+        encoding="utf-8")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         description=SYNOPSIS, epilog=EPILOG,
@@ -419,6 +432,9 @@ def main() -> int:
     ap.add_argument("--where", action="store_true",
                     help="report which corpus this would record into, and "
                          "which rule decided, then exit without building")
+    ap.add_argument("--hints", action="store_true",
+                    help="print proof hints for steps that outlast the "
+                         "watchdog's budgets, then exit")
     ap.add_argument("--no-record", dest="record", action="store_false",
                     default=None,
                     help="supervise the build but capture no trajectory "
@@ -436,6 +452,13 @@ def main() -> int:
     ap.add_argument("rest", nargs="*", metavar="...",
                     help="extra arguments passed through to isabelle build")
     args = ap.parse_args()
+
+    # First, before anything about a project is resolved: the hints are read
+    # by someone looking at a kill, possibly from outside the project, and
+    # need nothing but the install.
+    if args.hints:
+        sys.stdout.write(proof_hints())
+        return 0
 
     # Before anything reads it -- including `record`, which resolves at import
     # time below, and the child, which inherits this environment.  A flag is

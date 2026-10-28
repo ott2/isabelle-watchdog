@@ -65,6 +65,14 @@ repository clone does not have. `null` means the supervised command was not
 Isabelle at all; a dict with `null` parts means it was, and those parts could
 not be determined.
 
+**Proof hints, at the moment a build is killed.** `isabelle-build --hints`
+prints a short list of the usual reasons an Isabelle step outlasts the
+watchdog's budget, and how to tell a slow step from a looping one, gathered
+from proof work under Isabelle2025-2. Every `LOOP`, `TIMEOUT` and `STUCK`
+summary now ends with `hints: isabelle-build --hints`. The hints ship inside
+the package, so the command works from any install; `FAIL` does not carry the
+pointer, since a failed proof is not a budget problem.
+
 ### Record schema
 
 New top-level `isabelle` (above). Like `writer_version`, it cannot be
