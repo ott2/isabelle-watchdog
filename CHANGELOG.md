@@ -9,6 +9,55 @@ that changes what a record contains says so here explicitly, and
 `trajectory check` will tell you whether a corpus written by an older version
 still regenerates.
 
+## [Unreleased]
+
+### Changed
+
+**Load compensation reads the machine, not the build** (#8).
+
+The watchdog stretched its budgets only when the build's *own* CPU use fell
+below one core. An `isabelle build` is parallel, so when another job took half
+the machine it fell from ~4.5 cores to ~2.7 — still above the threshold — got
+nothing, and was killed at the wall: three false kills in one evening, on a
+budget that had 15–35% headroom that morning. The same rule erred the other way
+too: of 41 compensations of 1.5× or more in one corpus, 15 went to builds that
+had averaged 2.8–3.9 cores, sampled while winding down on an idle machine.
+
+A build's own CPU moves with its proof as much as with the machine, so it
+cannot tell the two apart. Each sample is now one `ps` over the whole machine,
+split by parentage into this build's process tree and everything else, and
+the factor is `1 / (1 − others / N)`, capped at `LOAD_FACTOR_MAX`. That is not
+a fitted constant: it is the slowdown a fair scheduler imposes on a build that
+could have used the whole machine. Other work at ~4 of 8 cores gives 2.0;
+light background gives ~1.05. Your build's own CPU no longer moves the budget
+at all, so a proof that got more expensive still trips it on time.
+
+On a CPU with performance and efficiency cores this under-compensates when
+other work holds the performance cores, since every core counts the same —
+#8's evening would have read 2.0 against 2.2–2.3 observed, which still clears
+the false kills. Under-compensation is the direction this errs in on purpose.
+
+**The wall budget is charged, not multiplied.** It used to be compared
+against elapsed time times the *current* factor, so a build squeezed and then
+freed had its extension withdrawn the moment the other job finished. Time is
+now billed as the build runs, and time given back is never taken away.
+
+**A build using no CPU still gets nothing**, however busy the machine is: that
+is a hang, not slowness. This is the one verdict left; `starved` is gone.
+
+Sampling is also cheaper: one machine-wide `ps` replaces a recursive `pgrep`
+per process in the tree plus a tree `ps`.
+
+### Record schema
+
+`contention` gains four keys: `others_cpu_s` and `others_duty` (what every
+other process used, over the run and over the last window), `cores` (the N
+the factor divides by), and `wall_charged_s` (what the wall budget was
+actually measured against). `verdict` is now `running`, `stalled` or
+`unknown`; `starved` is no longer written, and `load_factor_applied` is derived
+from other work rather than from the build. Records from earlier versions are
+unchanged, and `writer_version` separates the two.
+
 ## [0.6.3] — 2026-09-02
 
 ### Changed

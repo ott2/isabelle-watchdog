@@ -352,11 +352,24 @@ def test_a_stall_with_nothing_measured_omits_the_figure_rather_than_inventing():
         "no CPU in the last 15s — possibly a hang")
 
 
-@pytest.mark.parametrize("verdict", ["running", "unknown"])
-def test_a_build_that_got_its_cpu_needs_no_clause(verdict):
-    rec = {"verdict": verdict, "duty_cycle": 1.2, "cpu_time_s": 40.0}
+def test_a_budget_that_moved_says_what_moved_it():
+    """Raw CPU-seconds, not a share: "4 of 8 cores" reads as four idle ones,
+    which on a machine whose other four are efficiency cores is wrong."""
+    rec = {"verdict": "running", "cpu_time_s": 398.0, "others_cpu_s": 610.0,
+           "load_factor_applied": 2.0, "wall_charged_s": 74.0}
+    assert W._contention_note(rec, 148.0, 15.0) == (
+        "other work used 610s of CPU in 148s wall, "
+        "so 74s counted against the wall budget")
+
+
+@pytest.mark.parametrize("rec", [
+    None,
+    {"verdict": "unknown", "cpu_time_s": None},
+    {"verdict": "running", "cpu_time_s": 40.0, "others_cpu_s": 2.0,
+     "load_factor_applied": 1.03, "wall_charged_s": 39.0},   # background only
+])
+def test_a_budget_that_did_not_move_needs_no_clause(rec):
     assert W._contention_note(rec, 40.0, 15.0) == ""
-    assert W._contention_note(None, 40.0, 15.0) == ""
 
 
 @pytest.mark.parametrize("lines,tail", [
@@ -516,69 +529,115 @@ def test_a_falling_total_is_unmeasurable_rather_than_idle():
     grants no extension either -- the conservative behaviour survives, the
     false diagnosis does not."""
     assert W.duty_cycle([(0.0, 30.0), (10.0, 20.0)]) is None
-    assert W.contention(None, cap=4.0) == ("unknown", 1.0)
+    assert W.contention(None, 0.0, 8, cap=4.0) == ("unknown", 1.0)
     # An *equal* total is a real flat window, and still measures zero.
     assert W.duty_cycle([(0.0, 30.0), (10.0, 30.0)]) == 0.0
 
 
 @pytest.mark.parametrize("out, expected", [
-    ("  1234   0:01.22\n  1235   0:02.00\n", {1234: 1.22, 1235: 2.0}),  # macOS
-    ("1234 00:00:01\n", {1234: 1.0}),                                   # Linux
-    ("", None),                                    # nothing alive to read
-    ("garbage\n", None),                           # no pid column at all
-    ("  1234   0:01.22\ngarbage\n", {1234: 1.22}),  # one bad row is skipped
+    ("  1234     1   0:01.22\n  1235  1234   0:02.00\n",          # macOS
+     {1234: (1, 1.22), 1235: (1234, 2.0)}),
+    ("1234 1 00:00:01\n", {1234: (1, 1.0)}),                        # Linux
+    ("", None),                                      # nothing to read
+    ("garbage\n", None),                             # no pid column at all
+    ("  1234  1   0:01.22\ngarbage\n", {1234: (1, 1.22)}),  # a bad row skipped
 ])
-def test_the_sampler_reads_a_pid_column(monkeypatch, out, expected):
-    """`ps -o pid=,time=` rather than `-o time=`: the sum needs to know which
-    process each reading belongs to, or a departure is indistinguishable from
-    the whole tree suddenly using less."""
-    monkeypatch.setattr(W, "get_descendants", lambda pid: [])
+def test_the_sampler_reads_pid_parent_and_time(monkeypatch, out, expected):
+    """Pid so a departure is not mistaken for the tree using less; parent so
+    one reading of the whole machine can be split into this build's and
+    everyone else's."""
     monkeypatch.setattr(W.subprocess, "check_output", lambda *a, **k: out)
-    assert W.tree_cpu_by_pid(1234) == expected
+    assert W.machine_cpu() == expected
 
 
-@pytest.mark.parametrize("duty, verdict, factor", [
-    (None, "unknown", 1.0),
-    (0.0, "stalled", 1.0),
-    (0.01, "stalled", 1.0),
-    (0.5, "starved", 2.0),
-    (0.25, "starved", 4.0),
-    (0.1, "starved", 4.0),        # capped
-    (0.95, "running", 1.0),       # a healthy single-threaded build, jitter and all
-    (1.0, "running", 1.0),
-    (3.9, "running", 1.0),        # a healthy -j4 build
+def test_the_tree_is_found_by_parentage_and_the_rest_is_other_work():
+    table = {100: (1, 0.5),       # the watchdog: excluded, not competing work
+             200: (100, 1.0),     # the build
+             201: (200, 5.0),     # its JVM
+             202: (201, 9.0),     # an ML under the JVM, setsid or not
+             300: (1, 7.0),       # somebody else's eprover
+             301: (100, 0.01)}    # the `ps` taking this very sample
+    ours: set[int] = set()
+    tree, others = W.split_machine(table, 200, ours, exclude={100, 301})
+    assert tree == {200: 1.0, 201: 5.0, 202: 9.0}
+    assert others == {300: 7.0}
+
+
+def test_an_orphaned_worker_stays_this_builds():
+    """Isabelle's ML outliving its JVM is reparented to init and leaves the
+    parent walk.  Counted as other work, the build would be compensated for
+    its own CPU."""
+    ours: set[int] = set()
+    W.split_machine({200: (1, 1.0), 202: (200, 9.0)}, 200, ours)
+    tree, others = W.split_machine({200: (1, 1.0), 202: (1, 12.0)}, 200, ours)
+    assert tree == {200: 1.0, 202: 12.0}
+    assert others == {}
+
+
+def test_a_new_grandchild_of_a_known_process_is_still_found():
+    """The walk has to descend through processes already known to be ours, or
+    a session's fresh worker under an old JVM would read as somebody else."""
+    ours: set[int] = set()
+    W.split_machine({200: (1, 1.0), 201: (200, 2.0)}, 200, ours)
+    tree, others = W.split_machine(
+        {200: (1, 1.0), 201: (200, 2.0), 203: (201, 4.0)}, 200, ours)
+    assert 203 in tree and not others
+
+
+def test_other_work_is_counted_per_process_not_as_a_live_sum():
+    """Machine-wide, something exits every second.  A sum over live processes
+    would fall each time; per pid, a departure costs only what it did since
+    the last sample, and that loss under-compensates -- the safe direction."""
+    before = {1: 10.0, 2: 20.0, 3: 5.0}
+    after = {1: 12.0, 3: 6.0, 4: 1.5}     # 2 exited, 4 is new
+    assert W.others_cpu_delta(before, after) == pytest.approx(2.0 + 1.0 + 1.5)
+
+
+def test_a_reused_pid_is_counted_as_the_new_process_it_is():
+    assert W.others_cpu_delta({7: 50.0}, {7: 0.3}) == pytest.approx(0.3)
+
+
+@pytest.mark.parametrize("own, others, verdict, factor", [
+    (None, 0.0, "unknown", 1.0),
+    (3.0, None, "unknown", 1.0),
+    (0.0, 6.0, "stalled", 1.0),      # hung on a busy machine: still nothing
+    (0.01, 0.0, "stalled", 1.0),
+    (3.0, 0.0, "running", 1.0),      # alone on the machine
+    (3.0, 4.0, "running", 2.0),      # #8's evening: half the machine taken
+    (1.0, 6.0, "running", 4.0),      # three quarters taken
+    (1.0, 7.0, "running", 4.0),      # 1/(1-7/8) = 8, capped
+    (1.0, 8.0, "running", 4.0),      # all of it: the cap, not a division by 0
 ])
-def test_the_three_regimes(duty, verdict, factor):
-    assert W.contention(duty, cap=4.0) == (verdict, factor)
+def test_the_factor_follows_what_other_work_took(own, others, verdict, factor):
+    assert W.contention(own, others, 8, cap=4.0) == (verdict, factor)
 
 
-def test_a_stalled_tree_earns_no_extension():
-    """The case that makes this safe.
-
-    1/duty for a hung process is unbounded, so a naive factor would hand a
-    deadlock four times its deadline -- the opposite of the point.  No CPU is
-    not slowness, it is absence of work, and no amount of extra time fixes it.
-    """
-    _, factor = W.contention(0.0, cap=4.0)
-    assert factor == 1.0
+def test_the_builds_own_cpu_does_not_move_the_factor():
+    """The property #8 is about.  A build's own CPU moves with the proof as
+    much as with the machine, so it cannot be what the budget reads: a
+    parallel build at 2.7 cores on a contended machine and one at 0.5 of a core
+    winding down on an idle one were judged backwards by it."""
+    assert W.contention(2.7, 4.0, 8, 4.0) == W.contention(0.5, 4.0, 8, 4.0)
+    assert W.contention(0.5, 0.0, 8, 4.0) == ("running", 1.0)
 
 
-def test_a_build_running_flat_out_keeps_its_budget():
-    """The property the cost-regression signal rests on: a proof that got
-    genuinely more expensive burns CPU at full rate, so it is never mistaken
-    for a starved one and still trips its budget on time."""
-    assert W.contention(1.0, cap=4.0)[1] == 1.0
+def test_a_proof_that_got_dearer_still_trips_its_budget():
+    """The cost-regression signal: a harder proof burns more of its own CPU,
+    and other work's CPU does not rise because of it."""
+    assert W.contention(6.0, 0.4, 8, 4.0)[1] < 1.1
 
 
-def test_a_whole_core_is_not_measured_as_exactly_one():
-    """Nothing is scheduled for 100.0% of wall time, and the sampler lands
-    where a 1-second poll allows.  A strict boundary would label every healthy
-    single-threaded build `starved` -- harmless in budget terms, and a
-    systematically wrong label on most of the corpus."""
-    assert W.contention(0.96, cap=4.0) == ("running", 1.0)
+def test_a_quiet_machine_needs_no_threshold_to_stay_quiet():
+    """Half a core of background on eight reads 1.07 -- close enough to 1 that
+    a gate below some share would be a constant fitted to nothing."""
+    assert W.contention(3.0, 0.5, 8, 4.0)[1] == pytest.approx(1 / (1 - 0.5 / 8))
 
 
 def test_the_cap_is_honoured():
     """A budget that stretches without limit is not a budget."""
-    assert W.contention(0.1, cap=2.0)[1] == 2.0    # 1/duty would be 10
-    assert W.contention(0.5, cap=1.0)[1] == 1.0    # cap 1.0 disables entirely
+    assert W.contention(1.0, 6.0, 8, cap=2.0)[1] == 2.0
+    assert W.contention(1.0, 6.0, 8, cap=1.0)[1] == 1.0   # 1.0 disables
+
+
+def test_an_unknown_core_count_scales_nothing():
+    assert W.contention(3.0, 4.0, None, 4.0) == ("unknown", 1.0)

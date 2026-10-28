@@ -100,7 +100,7 @@ build system a project already has.
 | `WATCHDOG_TIMEOUT` | `20` | kill after N seconds of stalled stdout |
 | `WALL_TIMEOUT` | `40` | absolute wall-clock cap |
 | `BATTERY_FACTOR` | `2.0` | scale the budgets on battery power; `1.0` disables |
-| `LOAD_FACTOR_MAX` | `4.0` | cap on the measured contention factor; `1.0` disables |
+| `LOAD_FACTOR_MAX` | `4.0` | cap on the contention factor measured from other work; `1.0` disables |
 | `LOOP_PROGRESS_THRESHOLD` | `3` | consecutive same-line warnings before a loop kill |
 | `BUILD_PROGRESS_THRESHOLD` | `15` | passed to Isabelle as `-o build_progress_threshold` |
 | `WATCHDOG_LOG_DIR` | resolved (below) | where records go |
@@ -129,25 +129,38 @@ Battery throttling changes how much work a CPU-second *buys*. Nothing can
 measure that after the fact, so it takes an assumed factor — `BATTERY_FACTOR`.
 
 Sharing the machine changes how many CPU-seconds you *get* per wall-second,
-and that **is** measurable: a descheduled process accrues no CPU time at all.
-So the watchdog samples its process tree's CPU time and works out the **duty
-cycle** — CPU-seconds per wall-second. A build getting a quarter of a core has
-had a quarter of the budget it was charged for, and gets four times as long.
-Nothing is estimated, and nothing is calibrated: 0.25 of a core means the same
-thing on every machine.
+and that **is** measurable — but from the machine, not from the build. A
+build's own CPU use moves with its proof as much as with the machine, so it
+cannot tell a harder proof from a busier laptop. What other processes used
+can: another job's CPU does not rise because your proof got harder.
 
-Three cases, and the third is the point:
+So each sample is one `ps` over the whole machine, split into this build's
+process tree and everything else, and the wall budget is charged at
 
-| duty cycle | verdict | what happens |
-|---|---|---|
-| ~0 | stalled | killed on time — no CPU is a hang, and more time cannot fix it |
-| 0.05–0.9 | starved | budgets × 1/duty, capped at `LOAD_FACTOR_MAX` |
-| ≥ 0.9 | running | killed on time — a build using a full core is expensive, not starved |
+    1 / (1 − other work's cores / N)
 
-That last row is why this is a measurement and not a load-average heuristic: a
-proof that got genuinely slower burns CPU at full rate, so it still trips its
-budget and the regression is still visible. Scaling by an estimated system
-load would have hidden it.
+capped at `LOAD_FACTOR_MAX`. With other work holding half of an 8-core
+machine, a minute of wall clock costs the budget thirty seconds. The factor
+is not a calibrated constant: it is what a fair scheduler hands a build that
+could have used the whole machine, so it means the same thing on any machine.
+
+| situation | what happens |
+|---|---|
+| your build uses no CPU | killed on time — a hang, and more time cannot fix it, however busy the machine is |
+| other work is light | essentially nothing — background of half a core on eight is 1.07× |
+| other work holds much of the machine | the budget is charged more slowly, up to `LOAD_FACTOR_MAX` |
+| your build got more expensive | killed on time — your own CPU never moves the budget |
+
+That last row is the point: a proof that got genuinely slower still trips its
+budget, so the regression is still visible.
+
+Time given back is never taken away. The budget is charged as the build runs,
+so a build squeezed for a minute and then freed keeps the time that minute
+earned it.
+
+On a CPU with performance and efficiency cores this *under*-compensates when
+other work holds the performance cores, since every core counts the same. That
+is the direction to be wrong in: the tight budget is doing deliberate work.
 
 ### Where the corpus lives
 

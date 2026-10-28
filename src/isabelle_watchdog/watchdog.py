@@ -86,15 +86,16 @@ Environment:
     LOAD_FACTOR_MAX           Ceiling on the *measured* contention factor
                               (default: 4.0; 1.0 disables the measurement and
                               its `ps` calls).  A build sharing the machine
-                              gets fewer CPU-seconds per wall-second, which —
-                              unlike throttling — is directly measurable: the
-                              watchdog samples its process tree's CPU time and
-                              scales all three budgets by 1/duty-cycle, capped
-                              here.  Dimensionless, so the same number means
-                              the same thing on any machine; nothing is
-                              calibrated against the machine it was written on.
-                              A tree using no CPU at all is not starved but
-                              *stuck*, and gets no extension.
+                              gets fewer CPU-seconds per wall-second, which --
+                              unlike throttling -- is directly measurable: the
+                              watchdog samples what every *other* process used
+                              and charges the wall budget at 1/(1 - others/N),
+                              capped here, and scales the activity and loop
+                              budgets by the same factor.  Derived from fair
+                              scheduling rather than calibrated, so nothing is
+                              fitted to the machine it was written on.  The
+                              build's own CPU never moves it: a tree using no
+                              CPU at all is *stuck*, and gets no extension.
     CPU_SAMPLE_INTERVAL       Seconds between those samples (default: 5.0).
     LOOP_PROGRESS_THRESHOLD   Kill after N consecutive Isabelle
                               `command "X" running for ...s (line Y of theory Z)`
@@ -148,19 +149,12 @@ from . import guard  # run_guarded — capture must never break the build
 # Config
 # ---------------------------------------------------------------------------
 
-# Contention measurement (see the `contention` section below).  A duty cycle
-# under this is not slowness, it is absence of work: extending a budget for a
-# process getting no CPU would stretch a deadlock's deadline fourfold.
+# Contention measurement (see the `contention` section below).  A build whose
+# own tree uses less CPU than this is not slowed, it is not working: extending
+# its budget because the machine is busy would stretch a deadlock's deadline
+# fourfold.
 STALL_DUTY = 0.05
-# At or above this, treat the tree as having a whole core -- not a strict 1.0.
-# Nothing is scheduled for 100.0% of wall time (page faults, I/O, and the
-# sampler's own jitter: samples land where the 1-second select() poll allows),
-# so a healthy single-threaded build measures ~0.96 and a strict boundary
-# would label every one of them `starved` and hand it a few percent of budget
-# it does not need.  Being wrong here is cheap; being wrong *systematically*
-# puts a misleading label on most of the corpus.
-RUNNING_DUTY = 0.9
-# Seconds between tree-CPU samples.  The duty cycle is measured over a window
+# Seconds between CPU samples.  Duty cycles are measured over a window
 # of three of them rather than over one interval, because `ps` reports whole
 # seconds on Linux and a short window quantises the ratio into uselessness.
 # Derived rather than separately configurable: two knobs that must stay in
@@ -295,12 +289,27 @@ def get_descendants(pid: int) -> list[int]:
 #     descheduled process accrues no CPU time at all.  That is directly
 #     measurable, on this build, at the moment the question is asked.
 #
-# So load needs no prediction and no benchmark, and the measurement it needs
-# is dimensionless: the **duty cycle**, CPU-seconds per wall-second of the
-# process tree.  1.0 means a whole core's worth -- running flat out -- on any
-# machine, fast or slow, and a threshold expressed in it is not fitted to the
-# machine it was written on.  That matters more than the cost: a factor
-# calibrated here would be wrong everywhere else.
+# So load needs no prediction and no benchmark.  What it does need is the
+# right thing measured, and for its first two releases this measured the wrong
+# one: the build's own **duty cycle**, CPU-seconds per wall-second of its
+# process tree, with any build below one core's worth called starved.  That
+# asks the build how busy the machine is, and the build cannot say -- its CPU
+# use moves with the proof as much as with the machine.  A parallel build that
+# lost half the machine still ran at ~2.7 cores, read `running`, and was killed
+# at the wall for a reason outside its project (#8); a build winding down on
+# an idle machine read 0.5 of a core and was handed 1.9x its budget for
+# nothing.  Those are one error, made in both directions.
+#
+# The budget now follows what *other* processes took.  One `ps` over the
+# whole machine gives both: this build's tree by parentage, and everyone
+# else's CPU.  Another job's CPU cannot rise because a proof got harder, so
+# this is the battery rule's property recovered -- a fact about the machine,
+# not about the build -- and it is measured rather than assumed.  How it turns
+# into a factor is derived, not calibrated; see `contention`.
+#
+# The build's own duty cycle keeps the one job it is unconfounded for: telling
+# a hung tree, which uses no CPU, from one that is working.  That is the stall
+# clamp, and it is the only verdict left.
 #
 # Load average was the obvious alternative and does not work.  It is a 60 s
 # damped average, so its time constant is longer than the whole wall budget it
@@ -334,39 +343,128 @@ def _parse_ps_time(field: str) -> "float | None":
     return days * 86400 + secs
 
 
+def _cores() -> "int | None":
+    """Logical CPUs this process may run on -- the N in `contention`.
+
+    The affinity mask where the platform has one, since a container or a
+    `taskset` limits what the build could have had; the machine's count
+    otherwise.  Logical rather than physical, and every core counted the same:
+    see `contention` for what that costs on a heterogeneous CPU.
+    """
+    try:
+        return len(os.sched_getaffinity(0)) or None
+    except (AttributeError, OSError):
+        return os.cpu_count()
+
+
+def machine_cpu() -> "dict[int, tuple[int, float]] | None":
+    """`{pid: (ppid, cpu seconds)}` for every process on the machine, or None.
+
+    One `ps`, and it answers both questions a sample asks: which processes
+    are this build's (by following parent links from the child) and how much
+    CPU everything *else* used.  The tree-only sampler it replaced paid one
+    `pgrep -P` per process in the tree plus a `ps` -- at 130-280 ms per exec on
+    a Mac with a security agent in the path, the whole-machine read is the
+    cheaper of the two.
+
+    `/proc` would be faster on Linux and is deliberately not used: the saving
+    is milliseconds, and the platform branch would leave half of this untested
+    on whichever machine the suite ran on.
+
+    None on any failure (no `ps`, Windows), and the caller then applies no
+    adjustment -- unmeasured contention behaves exactly as it did before any
+    of this existed.
+    """
+    try:
+        out = subprocess.check_output(
+            ["ps", "-Ao", "pid=,ppid=,time="],
+            stderr=subprocess.DEVNULL, text=True, timeout=10,
+        )
+    except (subprocess.SubprocessError, FileNotFoundError, OSError):
+        return None
+    table: dict[int, tuple[int, float]] = {}
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) != 3 or not (parts[0].isdigit() and parts[1].isdigit()):
+            continue
+        secs = _parse_ps_time(parts[2])
+        if secs is not None:
+            table[int(parts[0])] = (int(parts[1]), secs)
+    return table or None
+
+
+def split_machine(table: "dict[int, tuple[int, float]]", root: int,
+                  ours: "set[int]", exclude: "set[int]" = frozenset(),
+                  ) -> "tuple[dict[int, float], dict[int, float]]":
+    """`(tree, others)`: CPU seconds per live pid, this build's and the rest.
+
+    The tree is everything reachable from `root` by parent links -- the same
+    relation `get_descendants` follows, and the one that binds Isabelle's
+    `setsid`-ed ML to its JVM (see `kill_tree`).
+
+    `ours` is every pid the tree has *ever* held, and it is updated here.
+    Once ours, always ours: an ML process orphaned when its JVM exits is
+    reparented to init and drops out of the parent walk, and if it then
+    counted as other work the build would be compensated for its own CPU.
+
+    `exclude` is the supervisor and its own sampling children -- neither is
+    competing work, and the `ps` doing the reading would otherwise appear in
+    every sample as a newly-born process.
+    """
+    children: dict[int, list[int]] = {}
+    for pid, (ppid, _) in table.items():
+        children.setdefault(ppid, []).append(pid)
+    stack, seen = [root], set()
+    while stack:
+        p = stack.pop()
+        if p in seen:
+            continue
+        seen.add(p)
+        if p in table:
+            ours.add(p)
+        stack.extend(children.get(p, ()))
+    tree = {p: c for p, (_, c) in table.items() if p in ours}
+    others = {p: c for p, (_, c) in table.items()
+              if p not in ours and p not in exclude}
+    return tree, others
+
+
 def tree_cpu_by_pid(pid: int) -> "dict[int, float] | None":
-    """CPU seconds per *live* process in the tree, or None if unreadable.
-
-    One `ps` over the whole tree -- 2-5 ms, sampled every few seconds, so a
-    fraction of a percent of a build.  `/proc` would be faster on Linux and is
-    deliberately not used: the saving is milliseconds, and the platform branch
-    would leave half of this untested on whichever machine the suite ran on.
-
-    None on any failure (no `ps`, Windows, a race with the tree exiting), and
-    the caller then applies no adjustment -- unmeasured contention behaves
-    exactly as it did before this existed.
+    """CPU seconds per *live* process in the tree rooted at `pid`, or None.
 
     **Per pid, not a total**, because the total this used to return was not
     monotonic and the whole measurement differentiates it -- see
     `accumulate_tree_cpu`.
     """
-    pids = [pid] + get_descendants(pid)
-    try:
-        out = subprocess.check_output(
-            ["ps", "-o", "pid=,time=", "-p", ",".join(str(p) for p in pids)],
-            stderr=subprocess.DEVNULL, text=True, timeout=5,
-        )
-    except (subprocess.SubprocessError, FileNotFoundError, OSError):
+    table = machine_cpu()
+    if table is None:
         return None
-    live: dict[int, float] = {}
-    for line in out.splitlines():
-        head, _, rest = line.strip().partition(" ")
-        if not head.isdigit():
-            continue
-        secs = _parse_ps_time(rest)
-        if secs is not None:
-            live[int(head)] = secs
-    return live or None
+    tree, _ = split_machine(table, pid, set())
+    return tree or None
+
+
+def others_cpu_delta(before: "dict[int, float]",
+                     after: "dict[int, float]") -> float:
+    """CPU seconds other processes used between two machine samples.
+
+    Per pid, for the reason `accumulate_tree_cpu` gives: a sum over live
+    processes falls whenever one exits, and machine-wide that is happening
+    constantly.  A process alive in both samples contributes what it added; a
+    new one contributes everything it has, since all of it was spent since the
+    earlier sample; one that exited contributes nothing, which loses the CPU
+    it spent before exiting.
+
+    That loss is the direction to be wrong in.  Under-counting other work
+    under-compensates -- the build is killed on the budget it was given --
+    where over-counting would stretch the budget of a build nobody was
+    competing with.  A pid whose reading *fell* has been reused, so it is
+    counted as the new process it is.
+    """
+    total = 0.0
+    for p, c in after.items():
+        b = before.get(p)
+        total += c - b if (b is not None and c >= b) else c
+    return total
 
 
 def accumulate_tree_cpu(seen: "dict[int, float]",
@@ -427,38 +525,59 @@ def duty_cycle(samples: "list[tuple[float, float]]",
     return (c1 - c0) / span
 
 
-def contention(duty: "float | None", cap: float) -> "tuple[str, float]":
-    """`(verdict, factor)` from a measured duty cycle.  Pure.
+def contention(own: "float | None", others: "float | None",
+               cores: "int | None", cap: float) -> "tuple[str, float]":
+    """`(verdict, factor)` from what this build and everything else used.
 
-    Three regimes, and the middle one is the only one that earns more time:
+    `own` and `others` are duty cycles over the same window -- CPU-seconds per
+    wall-second for this build's tree and for every other process -- and
+    `cores` is how many the machine has.  Pure.
 
-      - **stalled** -- essentially no CPU.  Either hung or starved to nothing,
-        and no extension helps either; extending here would turn a 40 s budget
-        into a 160 s one for a deadlock, which is the opposite of the point.
-        This *sharpens* the activity kill, which previously could not tell a
-        hang from a build that was working quietly.
-      - **starved** -- progressing, but on less than a core.  The build has
-        had `duty` of the machine, so the budget it has actually consumed is
-        `duty x` the wall clock; giving back `1/duty` restores what it would
-        have had uncontended.  Capped, because an uncapped factor is not a
-        budget.
-      - **running** -- a whole core or more.  Not starved, so nothing is owed.
-        This is the case that preserves the cost-regression signal: a proof
-        that got genuinely more expensive burns CPU at full rate and still
-        trips its budget on time.
+    **The factor is derived, not fitted.**  With N cores, a build that wants D
+    runnable threads and other work wanting O, a fair scheduler on a saturated
+    machine gives the build N*D/(D+O) cores and the others N*O/(D+O), which is
+    the `others` measured here.  A build that would fill the machine on its own
+    (D >= N -- Isabelle's default thread count is the core count) would have
+    had N, so it was slowed by
 
-    A parallel build (`-j4`) that is starved to one core's worth reads as
-    `running` and gets no extension.  That under-compensates, deliberately:
-    the failure it avoids is a build with real parallelism being handed 4x its
-    budget, and erring toward killing keeps the budget meaningful.
+        (D+O)/D  =  1 / (1 - others/N)
+
+    exactly, with no constant anywhere.  For a build that would *not* have
+    filled the machine (D < N) the true slowdown is smaller, so this is an
+    upper bound there and over-compensates, bounded by `cap`.  With other work
+    light the factor is close to 1 by itself -- an idle desktop's background
+    of half a core on eight reads 1.07 -- so no threshold is needed to keep a
+    quiet machine quiet.
+
+    **And no "spare capacity" gate**, though it looks like the obvious
+    refinement -- if cores sat idle, nobody waited.  On a heterogeneous CPU the
+    idle capacity is the efficiency cores: the evening #8 reports averaged
+    ~2.7 cores of build and ~4 of other work, 6.7 of 8 by this count, and the
+    build ran 2.2x slower.  The gate would have refused compensation in the
+    one case the change exists for.  The same evening shows the residue
+    that is left: N counts an efficiency core as a whole one, so when others
+    hold the performance cores `others/N` understates what they took -- 2.0
+    predicted against 2.2-2.3 observed.  That under-compensates, which is the
+    direction to be wrong in.
+
+    The one verdict:
+
+      - **stalled** -- the build's own tree used essentially no CPU.  Hung,
+        and extending a hang is the opposite of the point; `1/(1-others/N)`
+        knows nothing about whether this build is working.  The own duty
+        cycle is kept for exactly this, the one question it answers without
+        confusing the proof with the machine.
+      - **running** -- otherwise; `factor` says what the machine took.
+      - **unknown** -- nothing measured, nothing scaled.
     """
-    if duty is None:
+    if own is None or others is None or not cores:
         return "unknown", 1.0
-    if duty < STALL_DUTY:
+    if own < STALL_DUTY:
         return "stalled", 1.0
-    if duty >= RUNNING_DUTY:
-        return "running", 1.0
-    return "starved", min(cap, 1.0 / duty)
+    taken = others / cores
+    if taken >= 1.0:
+        return "running", max(1.0, cap)
+    return "running", max(1.0, min(cap, 1.0 / (1.0 - taken)))
 
 
 def orphaned_pids() -> "set[int]":
@@ -892,8 +1011,10 @@ def main() -> int:
         # observations rather than with the budgets in force.  What the
         # budgets say here is still exactly what they said before contention
         # existed -- divide by `battery_factor_applied` for the configured
-        # values, then multiply by `contention.load_factor_applied` for what
-        # was actually enforced at the kill.
+        # values.  The wall budget is enforced against
+        # `contention.wall_charged_s`, not against elapsed time; the activity
+        # and loop budgets against themselves times the factor in force at
+        # the time, `contention.load_factor_applied` at the end of the run.
         "load_factor_max": load_factor_max,
     }
 
@@ -1008,19 +1129,31 @@ def main() -> int:
     # confident wrong one is the failure this file opens by describing.
     roles_meaningful = not stores_all_heaps(args)
 
-    # Contention state.  `load_factor` multiplies all three budgets, exactly as
-    # BATTERY_FACTOR does -- but measured from this build rather than assumed
-    # about the machine, and re-measured as the machine changes under it.
-    # Samples are (monotonic, tree cpu seconds); the first is taken at spawn so
-    # the first duty cycle is available a window later.
+    # Contention state.  `load_factor` is what other work is currently taking
+    # from this build (see `contention`), and the three budgets read it in two
+    # different ways -- see the wall check below.  Samples are (monotonic,
+    # cumulative CPU seconds), one list for this build's tree and one for
+    # everything else; the first of each is taken at spawn so the first duty
+    # cycle is available a window later.
     cpu_samples: list[tuple[float, float]] = []
+    others_samples: list[tuple[float, float]] = []
     # Every pid this tree has ever held, with the most CPU it was seen to have
     # used.  The sum is the build's cumulative CPU and it only ever rises; a
     # `poly` worker that finishes keeps the seconds it spent (see
     # `accumulate_tree_cpu`).
     cpu_seen: dict[int, float] = {}
+    ours: set[int] = set()
+    # Not competing work: this process, and its children -- the `ps` taking
+    # each sample among them.  The build is a child too, which is harmless:
+    # the exclusion applies only to the other-work side, and the build's tree
+    # is found by parentage regardless.
+    me = os.getpid()
+    others_prev: dict[int, float] = {}
+    others_total = 0.0
+    cores = _cores()
     load_factor = 1.0
     duty: float | None = None
+    others_duty: float | None = None
     # The run's CPU seconds, and deliberately NOT `cpu_samples[-1]`: the
     # sample below is taken at *spawn*, as a baseline for the first duty
     # cycle, and is a claim about the machine a millisecond before the build
@@ -1028,14 +1161,32 @@ def main() -> int:
     # baseline for any run too short to sample again -- a 3.4 s build filed
     # `cpu_time_s: 0.02` beside a correctly-null `duty_cycle`, a pair that
     # cannot both be true.  Set only from an in-loop sample, so the baseline
-    # cannot reach the record at all.
+    # cannot reach the record at all.  `others_cpu` follows the same rule.
     cpu_total: float | None = None
+    others_cpu: float | None = None
     contention_verdict = "unknown"
+
+    def sample(at: float) -> bool:
+        """One machine-wide reading into both lists.  False if unreadable."""
+        nonlocal others_prev, others_total
+        table = machine_cpu()
+        if table is None:
+            return False
+        skip = {me} | {p for p, (pp, _) in table.items() if pp == me}
+        tree, others = split_machine(table, proc.pid, ours, skip)
+        cpu_samples.append((at, accumulate_tree_cpu(cpu_seen, tree)))
+        if others_prev or others_samples:
+            others_total += others_cpu_delta(others_prev, others)
+        others_prev = others
+        others_samples.append((at, others_total))
+        return True
+
     if load_factor_max > 1.0:
-        s0 = tree_cpu_by_pid(proc.pid)
-        if s0 is not None:
-            cpu_samples.append((wall_start, accumulate_tree_cpu(cpu_seen, s0)))
+        sample(wall_start)
     next_cpu_sample = wall_start + cpu_sample_interval
+    # Seconds billed against the wall budget so far (see the wall check).
+    wall_charged = 0.0
+    last_charge = wall_start
 
     # Write log header
     with open(log_path, "w") as log_f:
@@ -1165,35 +1316,51 @@ def main() -> int:
             # unaffected by moving: `last_activity` was just reset above.
             now = time.monotonic()
 
-            # How much of a CPU is this build actually getting?  Sampled on a
-            # timer rather than at the moment a budget trips, because the
-            # answer has to be about the recent past: a build that ran flat
-            # out and then hung looks healthy measured over the whole run.
-            # One `ps` per interval, so a fraction of a percent.
+            # What is other work taking from this build, and is the build
+            # itself still working?  Sampled on a timer rather than at the
+            # moment a budget trips, because both answers have to be about
+            # the recent past: a build that ran flat out and then hung looks
+            # healthy measured over the whole run.  One machine-wide `ps` per
+            # interval.
             if load_factor_max > 1.0 and now >= next_cpu_sample:
                 next_cpu_sample = now + cpu_sample_interval
-                sample = tree_cpu_by_pid(proc.pid)
-                if sample is not None:
-                    cpu_now = accumulate_tree_cpu(cpu_seen, sample)
-                    cpu_samples.append((now, cpu_now))
-                    # Cumulative for the tree since it spawned, so the latest
-                    # reading is the run's total regardless of what the window
-                    # below prunes.  That sentence was false until #6 -- the
-                    # sum was over the *live* tree, so it fell whenever a
-                    # session's worker exited.
-                    cpu_total = cpu_now
-                    cpu_samples = [s for s in cpu_samples
-                                   if now - s[0] <= cpu_window] or cpu_samples[-1:]
+                if sample(now):
+                    # Cumulative since spawn, so the latest reading is the
+                    # run's total regardless of what the window below prunes.
+                    # That sentence was false until #6 -- the sum was over the
+                    # *live* tree, so it fell whenever a session's worker
+                    # exited.
+                    cpu_total = cpu_samples[-1][1]
+                    others_cpu = others_samples[-1][1]
+                    cpu_samples = [x for x in cpu_samples
+                                   if now - x[0] <= cpu_window] or cpu_samples[-1:]
+                    others_samples = [x for x in others_samples
+                                      if now - x[0] <= cpu_window] or others_samples[-1:]
                     # 0.9 of the interval: samples land where the 1-second
                     # select() poll allows, not on the tick, and rejecting a
                     # 0.98-second span as too short would drop every other
                     # measurement.
                     duty = duty_cycle(cpu_samples, cpu_sample_interval * 0.9)
-                    contention_verdict, load_factor = contention(duty,
-                                                                 load_factor_max)
+                    others_duty = duty_cycle(others_samples,
+                                             cpu_sample_interval * 0.9)
+                    contention_verdict, load_factor = contention(
+                        duty, others_duty, cores, load_factor_max)
 
-            # Wall-clock
-            if now - wall_start >= wall_timeout * load_factor:
+            # Wall-clock, charged rather than compared.  Each pass bills the
+            # time since the last one at the rate the machine was giving, so
+            # a stretch spent sharing the machine costs the budget less than
+            # its wall-clock length.  It used to be `elapsed >= wall *
+            # load_factor` with the factor *current*, which multiplied the
+            # whole budget by the latest reading: a build squeezed for a
+            # minute and then freed had its extension withdrawn the moment
+            # the other job finished, and could be killed by a budget that
+            # shrank under it.  Charging can only accumulate, so time given
+            # back is never taken away.  Same accounting as `elapsed_s_ac`,
+            # which normalises by the battery factor -- this is that integral
+            # with a rate that varies.
+            wall_charged += (now - last_charge) / load_factor
+            last_charge = now
+            if wall_charged >= wall_timeout:
                 timeout_reason = "wall"
                 break
 
@@ -1210,7 +1377,12 @@ def main() -> int:
                 timeout_reason = "loop_progress"
                 break
 
-            # Activity
+            # Activity.  This one, and the loop count above, read the factor
+            # as it stands rather than charging it: both measure a stretch
+            # of the last twenty-odd seconds, about the length of the window
+            # the factor was measured over, so the current reading is the
+            # one that describes them.  The wall budget spans the whole run,
+            # which is why only it accumulates.
             idle = now - last_activity
             limit = activity_timeout if build_started else startup_timeout
             if idle >= limit * load_factor:
@@ -1279,11 +1451,24 @@ def main() -> int:
     # how the message came to say "used no CPU" beside a `cpu_time_s` of 35.88
     # in the same run (#6).  One dict, quoted by both, cannot disagree with
     # itself.
+    #
+    # `others_*` and `cores` are the inputs the factor is now computed from
+    # (#8), kept for the same reason the build's own figures are: whatever
+    # this file does with them next, "how much of the machine was somebody
+    # else's" stays answerable.  `wall_charged_s` is what the wall budget was
+    # actually measured against, so a reader can see how close a build came
+    # without re-running the policy.
     contention_rec = {
         "cpu_time_s": (round(cpu_total, 2) if cpu_total is not None else None),
         "duty_cycle": (round(duty, 3) if duty is not None else None),
+        "others_cpu_s": (round(others_cpu, 2)
+                         if others_cpu is not None else None),
+        "others_duty": (round(others_duty, 3)
+                        if others_duty is not None else None),
+        "cores": cores,
         "verdict": contention_verdict,
         "load_factor_applied": round(load_factor, 2),
+        "wall_charged_s": round(wall_charged, 1),
     }
 
     # Trajectory capture (record.py): a builds.jsonl record carrying this
@@ -1676,17 +1861,28 @@ def _contention_note(rec: "dict | None", elapsed_s: float,
     was wrong -- and the wording sent them away from the log, which had the
     answer (#6).  So: scope the observation to its window, carry the cumulative
     figure that would contradict it, and hedge the inference.
+
+    **Other work is reported in CPU-seconds, not as a share of the machine.**
+    "4 of 8 cores" reads as four idle cores, and on a machine whose other four
+    are efficiency cores that is the wrong conclusion on exactly the evening
+    it matters.  Two raw figures also say more than their ratio: other work's
+    CPU rising run over run is the signal, and a share would hide it.  Said
+    only when the budget actually moved; on a quiet machine the figure is
+    background and the clause would be noise beside every kill.
     """
     rec = rec or {}
     verdict = rec.get("verdict", "unknown")
-    duty, cpu = rec.get("duty_cycle"), rec.get("cpu_time_s")
+    cpu = rec.get("cpu_time_s")
     used = (f", {cpu:g}s of CPU in {elapsed_s:.0f}s wall"
             if cpu is not None else "")
-    if verdict == "starved" and duty:
-        return (f"machine contended — this build got {duty:.2f} of a core, "
-                f"and its budgets were scaled to match")
     if verdict == "stalled":
         return (f"no CPU in the last {window:.0f}s{used} — possibly a hang")
+    others = rec.get("others_cpu_s")
+    charged = rec.get("wall_charged_s")
+    if (others is not None and charged is not None
+            and round(rec.get("load_factor_applied") or 1.0, 1) > 1.0):
+        return (f"other work used {others:g}s of CPU in {elapsed_s:.0f}s "
+                f"wall, so {charged:g}s counted against the wall budget")
     return ""
 
 

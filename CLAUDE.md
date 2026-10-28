@@ -289,31 +289,88 @@ cost-regression signal survives. What differs is where the number comes from:
 (Linux); anywhere else the state is unknown and nothing is scaled — which is
 why running elsewhere was never broken, only unscaled.
 
-*Contention* is measured, not predicted. The watchdog samples its process
-tree's CPU time (`ps`, every `CPU_SAMPLE_INTERVAL`) and computes a **duty
-cycle** — CPU-seconds per wall-second. That quantity is dimensionless: 1.0 is
-a whole core's worth on any machine, fast or slow, so a threshold expressed in
-it is not fitted to the machine it was written on. Three regimes:
+*Contention* is measured, not predicted — and **what is measured is the
+machine, not the build.** One `ps -Ao pid=,ppid=,time=` per
+`CPU_SAMPLE_INTERVAL` gives both halves: this build's tree, found by parent
+links from the child, and the CPU every *other* process used. The factor is
 
-- **stalled** (`duty < STALL_DUTY`) — no CPU. Not slowness, the *absence* of
-  work, and no extension helps. Critically, `1/duty` is unbounded as duty → 0,
-  so the naive rule would hand a deadlock four times its deadline. It also
-  sharpens the activity kill: "no output" could be a build working quietly,
-  "no output and no CPU" could not, and the summary says so.
-- **starved** (`STALL_DUTY ≤ duty < RUNNING_DUTY`) — progressing on less than
-  a core. Budgets × `min(LOAD_FACTOR_MAX, 1/duty)`, restoring what the build
-  would have had uncontended.
-- **running** (`duty ≥ RUNNING_DUTY`) — a core or more. Nothing owed. **This
-  is the row the design turns on**: a proof that got genuinely more expensive
-  burns CPU at full rate, so it is never mistaken for a starved one and still
-  trips its budget on time. Scaling by an *estimated* load factor would have
-  made those two indistinguishable.
+    1 / (1 − others / N)          capped at LOAD_FACTOR_MAX
 
-`RUNNING_DUTY` is 0.9, not 1.0, because nothing is scheduled for 100.0% of
-wall time; a strict boundary labels every healthy single-threaded build
-`starved`. A parallel build starved to one core reads as `running` and gets
-nothing — deliberate under-compensation, since erring toward killing keeps the
-budget meaningful.
+with N the logical cores, and it is **derived, not fitted**. On a saturated
+machine a fair scheduler gives a build wanting D runnable threads N·D/(D+O)
+cores against other work's O, and the others the remaining N·O/(D+O) — which
+is what `others` measures. A build that would fill the machine alone (D ≥ N;
+Isabelle's default thread count is the core count) would have had N, so it
+was slowed by (D+O)/D, which is exactly the expression above. For a build
+that would not have filled it the true slowdown is smaller and this
+over-compensates, bounded by the cap. With other work light the factor is
+near 1 by itself — half a core of background on eight reads 1.07 — so no
+threshold keeps a quiet machine quiet.
+
+**It used to measure the build's own duty cycle**, and called anything below
+a whole core `starved`. That asks the build how busy the machine is, and a
+build's CPU moves with its proof as much as with the machine. Both directions
+failed in the ndtht corpus (#8): a parallel build that lost half the machine
+still ran at ~2.7 cores, read `running`, and was killed at the wall three
+times in an evening; and of 41 compensations of 1.5× or more, 15 went to
+builds that had averaged 2.8–3.9 cores over the run, sampled while winding
+down on an idle machine. The bias was systematic, not noise — the build-side
+share under-read the real slowdown by ~30% — so no threshold on that variable
+could have fixed it. Another job's CPU cannot rise because a proof got
+harder, which is the battery rule's one essential property, recovered by
+measurement rather than assumption.
+
+The one verdict left is **stalled** (`own duty < STALL_DUTY`): no CPU in the
+build's own tree is not slowness but absence of work, so it earns nothing
+however busy the machine is — `1/(1−others/N)` knows nothing about whether
+*this* build is working, and extending a hang would hand a deadlock four times
+its deadline. That is the build's own duty cycle doing the one job it is
+unconfounded for. It also sharpens the activity kill: "no output" could be a
+build working quietly, "no output and no CPU" could not, and the summary says
+so. Everything else is `running`, with `load_factor_applied` saying what the
+machine took. (`starved` no longer exists; `writer_version` separates the
+eras.)
+
+Three things that look like refinements and were not taken:
+
+- **A "spare capacity" gate** — no extension unless the machine is
+  saturated, since idle cores mean nobody waited. On a heterogeneous CPU the
+  idle capacity is the efficiency cores: #8's evening was ~2.7 cores of build
+  and ~4 of other work, 6.7 of 8, and the build ran 2.2× slower. The gate
+  would have refused compensation in the case the change exists for.
+- **A denominator that knows P from E cores.** N counts every logical core
+  the same, so when other work holds the performance cores `others/N`
+  understates what it took — 2.0 predicted against 2.2–2.3 observed on #8's
+  evening. That under-compensates, the direction to be wrong in; correcting
+  it needs a P:E throughput ratio, which is a constant fitted to one chip.
+- **Calibrating against an idle machine.** Nothing here has a reference
+  point to calibrate: the factor is arithmetic on two measurements taken at
+  the same moment.
+
+**The wall budget is charged, not multiplied.** Each pass of the read loop
+bills the time since the last at `1/load_factor`, and the build is killed when
+`wall_charged_s` reaches `WALL_TIMEOUT`. It used to be `elapsed ≥ wall ×
+load_factor` with the factor *current* — the latest reading multiplying the
+whole budget, so a build squeezed for a minute and then freed had its
+extension withdrawn the moment the other job finished, and could be killed by
+a budget that shrank under it. Charging only accumulates. It is the integral
+`elapsed_s_ac` already computes for battery, with a rate that varies. The
+activity and loop budgets still read the current factor: both measure a
+stretch about as long as the 15 s window the factor came from, so the current
+reading is the one that describes them.
+
+Other work is accounted **per pid**, for the reason the next paragraph gives
+for the build's own tree, and with one difference: a process that exits
+between samples takes its last interval's CPU with it. That under-counts other
+work, which under-compensates — the safe direction here, where over-counting
+would stretch the budget of a build nobody was competing with. Pids the tree
+has *ever* held stay the build's, so an ML orphaned when its JVM exits is not
+counted as somebody else's work and used to compensate the build for its own
+CPU. The supervisor and the `ps` sampling it are excluded from both sides.
+
+The single machine-wide `ps` is also *cheaper* than what it replaced — a
+recursive `pgrep -P` per process in the tree plus a tree `ps`, at 130–280 ms
+per exec on the development Mac.
 
 **The duty cycle differentiates a total, so the total has to be monotonic —
 and summing `ps` does not give one.** `ps` reports the processes that exist
@@ -337,8 +394,9 @@ smaller consequences, both the standing rules applied:
   diagnosis beside it. Same argument as a `null` role under `-b`.
 - **Over-counting is the safe direction.** Pid reuse is guarded with `>`
   rather than assignment. It over-counts until the new process passes the old
-  one's total, which reads as `running` and grants nothing; under-counting is
-  the false `stalled` above.
+  one's total, which can only move the build *away* from `stalled` — and the
+  build's own CPU no longer moves the factor at all; under-counting is the
+  false `stalled` above.
 
 **Gating `stalled` on cumulative CPU was the reported suggestion, and it is
 the wrong repair.** "Don't say stalled if `cpu_time_s / elapsed_s` is high"
@@ -351,7 +409,7 @@ in the *message* instead, where it lets a reader check the verdict rather than
 silently overriding it.
 
 The middle test layer could not have caught this and did not: `cpu_stub` holds
-a duty cycle still, which is the one thing that cannot reproduce a *departure*.
+a machine still, which is the one thing that cannot reproduce a *departure*.
 The regression test uses a real tree and the real `ps`, and asserts the live
 sum fell before claiming the accounted total did not — otherwise a run whose
 timing missed the departure passes vacuously.
@@ -369,12 +427,21 @@ line sent one away from `last-build.log`, which had the answer. Same shape as
 `_contention_note` also *quotes the record's own dict* rather than re-deriving
 from the same variables, which is why the two can no longer disagree.
 
+When the budget moved, the kill says what moved it — `other work used 610s of
+CPU in 148s wall, so 74s counted against the wall budget` — in CPU-seconds
+rather than as a share. "4 of 8 cores" reads as four idle ones, which on a
+machine whose other four are efficiency cores is the wrong conclusion on
+exactly the evening it matters; and two raw figures say more than their
+ratio, since other work's CPU rising from one kill to the next is the signal.
+
 **Load average was tried and rejected.** It is free to read (0.45 µs) and
 useless here: a 60 s damped average has a longer time constant than the whole
 40 s budget it would govern — measured, a workload already 1.27× slower after
 5 s still read as idle — and on a heterogeneous CPU (4 P + 4 E cores on the
 development machine) scheduler migration swamps what signal remains, with no
-correct denominator. `LOAD_FACTOR_MAX=1.0` disables the measurement entirely,
+correct denominator. Whole-machine CPU from `ps` answers the same question
+without the time constant: it is differentiated over the same 15 s window as
+everything else. `LOAD_FACTOR_MAX=1.0` disables the measurement entirely,
 `ps` calls included.
 
 **The read loop is `select()` + `os.read()`, and both halves are load-bearing.**
@@ -540,13 +607,16 @@ One JSON line per attempt. Design commitments, all load-bearing:
   slower" and "the clock got tighter" produce identical records. Values are
   *effective* (post-battery-scaling); divide by `battery_factor_applied`.
 - **`contention` records what the machine gave, not what the budget allowed.**
-  `cpu_time_s`, `duty_cycle`, `verdict`, `load_factor_applied`. The
+  `cpu_time_s`, `duty_cycle`, `others_cpu_s`, `others_duty`, `cores`,
+  `verdict`, `load_factor_applied`, `wall_charged_s` — the build's own CPU,
+  everyone else's, the core count the factor divided by, and what the wall
+  budget was actually measured against (all since 0.7.0 bar the first four). The
   *observations* are stored, not just the derived factor — the policy above
   them will change and these will not, and without them "that timeout was a
   hard proof" and "that timeout was a busy laptop" are indistinguishable,
   which is the same failure `limits` exists to prevent one layer up.
   `limits.load_factor_max` holds the *ceiling* rather than the factor, since
-  the factor is measured during the run and can vary. All four are `null`
+  the factor is measured during the run and can vary. The measured ones are `null`
   when nothing was measured, and that includes a run too short to sample: the
   first sample is taken at *spawn*, as the baseline the first duty cycle is
   measured against, so it describes the machine a millisecond before the build
