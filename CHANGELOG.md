@@ -9,7 +9,14 @@ that changes what a record contains says so here explicitly, and
 `trajectory check` will tell you whether a corpus written by an older version
 still regenerates.
 
-## [Unreleased]
+## [0.7.0] — 2026-10-28
+
+A minor bump rather than a patch, on the record-schema rule: `contention`'s
+`verdict` and `load_factor_applied` now mean something different (see
+*Record schema*), so contention written before and after this release must not
+be pooled without knowing which is which — select with
+`corpus.writer_at_least(rec, "0.7.0")`. It also changes when a build is
+killed, which on its own has taken a minor number here before (0.4.0).
 
 ### Changed
 
