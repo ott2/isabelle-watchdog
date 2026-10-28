@@ -48,7 +48,27 @@ is a hang, not slowness. This is the one verdict left; `starved` is gone.
 Sampling is also cheaper: one machine-wide `ps` replaces a recursive `pgrep`
 per process in the tree plus a tree `ps`.
 
+### Added
+
+**Records say which Isabelle ran the build** (#9). A new top-level
+`isabelle` field — `{"tool", "identifier", "id"}`, for example
+`{"tool": "/Applications/Isabelle2026.app/bin/isabelle", "identifier":
+"Isabelle2026", "id": "096842708b28"}`. Building the same sessions under two
+releases into one corpus otherwise mixes their timings silently, and a
+failure under the new release looks exactly like a regression in the theory.
+
+It is read from the files Isabelle's own settings script reads, so no process
+is started: the command is resolved through `PATH` and symlinks as the
+launcher resolves itself, `identifier` is `$ISABELLE_IDENTIFIER` if set and
+`etc/ISABELLE_IDENTIFIER` otherwise, and `id` is `etc/ISABELLE_ID`, which a
+repository clone does not have. `null` means the supervised command was not
+Isabelle at all; a dict with `null` parts means it was, and those parts could
+not be determined.
+
 ### Record schema
+
+New top-level `isabelle` (above). Like `writer_version`, it cannot be
+back-filled: absence means "written before 0.7.0".
 
 `contention` gains four keys: `others_cpu_s` and `others_duty` (what every
 other process used, over the run and over the last window), `cores` (the N

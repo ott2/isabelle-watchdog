@@ -574,6 +574,20 @@ One JSON line per attempt. Design commitments, all load-bearing:
   `0.1.0.dev0`, so no released version distinguishes it and no future record
   can be on the wrong side of it. A version-based branch there would be a
   second rule for a question the date already answers.
+- **`isabelle` says which Isabelle ran** (#9) — `{tool, identifier, id}`,
+  the same argument one level down: a project building its sessions under
+  two releases into one corpus otherwise cannot tell a release's regression
+  from its own, and timings pool silently. Read from the files Isabelle's own
+  `lib/scripts/getsettings` reads — `etc/ISABELLE_IDENTIFIER`, overridden by a
+  non-empty `$ISABELLE_IDENTIFIER` exactly as getsettings does, and
+  `etc/ISABELLE_ID` — under the grandparent of `argv[0]` resolved through
+  `PATH` and symlinks, which is how the launcher finds its own home. No
+  process is started; `isabelle version` would answer too, at a JVM's cost.
+  Three distinct values, kept apart for the usual reason: `null` means the
+  command was not Isabelle at all (basename test, the one
+  `inject_progress_threshold` uses); a dict of nulls means it was, and could
+  not be resolved; a shim on `PATH` gets `tool` and nothing else. A clone has
+  no `ISABELLE_ID`, and `null` beats spawning `hg`. Cannot be back-filled.
 - **Allowlist capture, tracked or not.** `git add -u` then `git add -A`, both
   over `SOURCE_PATHSPECS` (`*.thy`, `*ROOT`, `*ROOTS`; override with
   `BUILD_SOURCE_PATHSPECS`). Capture was tracked-only until 2026-07-27, which

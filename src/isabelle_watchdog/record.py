@@ -76,6 +76,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
@@ -186,6 +187,54 @@ KEY_ANYWHERE_RE = re.compile(
 # Searching the whole section would read "expect: no timeout this time, ok" as
 # predicting a timeout; an unscored note is better than a miscounted one.
 OUTCOME_RE = re.compile(r"^\W*(ok|fail|timeout)\b", re.IGNORECASE)
+
+
+def _read_setting(path: Path) -> "str | None":
+    """One of Isabelle's `etc/` files, stripped; None if absent or empty."""
+    try:
+        return path.read_text().strip() or None
+    except OSError:
+        return None
+
+
+def isabelle_of(argv: "list[str]") -> "dict | None":
+    """Which Isabelle `argv` runs: `{tool, identifier, id}`, or None (#9).
+
+    None when the command is not Isabelle at all -- the watchdog supervises any
+    argv, and the test is the one `inject_progress_threshold` uses, the
+    basename.  A dict whose parts are None when it is Isabelle and a part
+    cannot be determined: "not an Isabelle build" and "an Isabelle build we
+    could not identify" are different claims, and a reader filtering by
+    release needs to tell them apart.
+
+    Read from the files Isabelle's own `lib/scripts/getsettings` reads, so no
+    process is started -- `isabelle version` would answer too, at the cost of
+    a JVM per build.  `bin/isabelle` finds its home as the grandparent of
+    itself *after* resolving symlinks, so `tool` is resolved the same way and
+    the same files are read.  `identifier` honours a non-empty
+    `$ISABELLE_IDENTIFIER` over the file, as getsettings does (`[ -z ... ]`):
+    set deliberately, it is what Isabelle used, heaps included.  `id` is the
+    release's changeset, and a repository clone has none -- `hg id` would
+    supply one, and None is the honest answer without spawning it.
+
+    The environment and PATH read here are the child's: it inherits both.
+    """
+    if not argv or Path(argv[0]).name != "isabelle":
+        return None
+    try:
+        found = shutil.which(argv[0])
+        tool = Path(os.path.realpath(found)) if found else None
+    except (OSError, ValueError):
+        tool = None
+    if tool is None:
+        return {"tool": None, "identifier": None, "id": None}
+    etc = tool.parent.parent / "etc"
+    return {
+        "tool": str(tool),
+        "identifier": (os.environ.get("ISABELLE_IDENTIFIER")
+                       or _read_setting(etc / "ISABELLE_IDENTIFIER")),
+        "id": _read_setting(etc / "ISABELLE_ID"),
+    }
 
 
 class CaptureUnavailable(Exception):
@@ -773,6 +822,12 @@ def _record(argv, outcome, exit_code, timeout_reason,
         "contributor": contributor,          # git config user.email or "unknown"
         "origin_url": origin_url or None,     # the clone this came from
         "command": argv,
+        # Which Isabelle that command ran (#9).  Beside `command` because it
+        # qualifies it, and recorded for #7's reason one level down: a corpus
+        # pooling builds under two releases otherwise mixes their timings
+        # silently, and cannot tell a release's regression from the theory's.
+        # Cannot be back-filled; absence means "written before 0.7.0".
+        "isabelle": isabelle_of(argv),
         "outcome": outcome,                  # ok | fail | timeout
         "exit_code": exit_code,
         "timeout_reason": timeout_reason or None,

@@ -231,6 +231,15 @@ def test_the_version_is_a_release_not_an_uninstalled_tree(trajectory):
     assert trajectory.records[0]["writer_version"] != "0+unknown"
 
 
+def test_every_record_says_which_isabelle_it_ran(trajectory):
+    """#9, end to end through a real capture.  The fixture's argv is an
+    `isabelle build`, so the field is a dict, never null -- its values depend
+    on what this machine has on PATH, which `test_which_isabelle.py` pins down
+    with a fake install."""
+    for rec in trajectory.records:
+        assert set(rec["isabelle"]) == {"tool", "identifier", "id"}, rec
+
+
 def test_a_reader_shows_the_writer_without_being_taught_about_it(trajectory,
                                                                 capsys):
     """`show` prints `rec.items()`, not a declared field list, so provenance
