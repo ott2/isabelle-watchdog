@@ -9,6 +9,81 @@ that changes what a record contains says so here explicitly, and
 `trajectory check` will tell you whether a corpus written by an older version
 still regenerates.
 
+## [0.8.0] — 2026-11-28
+
+A minor bump: what `trajectory check` reports, and what its verdicts mean,
+change. No record changes, and nothing needs to be rewritten. Re-run `check`.
+
+### Changed
+
+**`check` verifies a record by rebuilding its snapshot, not by re-diffing
+objects git deletes.**
+
+Each record names the tree id of its snapshot, which is a hash of that
+snapshot's entire content. `check` now starts from the commit each run began
+at, applies the payloads in order, and confirms that each one rebuilds exactly
+the id it names. That needs only the corpus and the project's history.
+
+It used to regenerate each payload with `git diff <base> <tree>`, which needs
+both snapshot trees. Those are throwaway objects nothing references, so
+`git gc` deletes them after two weeks, and a record went from `sound` to
+`unverified` ("the tree objects … have been pruned") with nothing about it
+having changed. On one long-running corpus that was 1476 records, with about
+1700 more due at the next gc. Rebuilt from their commits, every one of them
+reproduces its recorded content.
+
+**Expect `check` to find old `.strip()` damage it could not see before.**
+Payloads written before the `.strip()` fix (June–July 2026 in the corpora this
+was tested on) that were never repaired had usually lost their objects by the
+time anyone looked, so they read `unverified`. They now read `truncated`, and
+`check` exits 1 until `repair --apply` restores them. Each repair is confirmed
+against the record's own tree id before it is offered. One corpus had 222.
+
+What this means in practice:
+
+- **`unverified` now means no commit reaches the record**: its commit is not
+  in the repository's history (rewritten, or not fetched), or an earlier record
+  in the same run did not rebuild and its content is unknown. The detail says
+  which, and the summary groups them.
+- **`sound` also requires well-formed hunks.** `git apply` accepts a payload
+  that went through `.strip()` and rebuilds the right tree from it, so a
+  matching id alone is not enough.
+- **A `.strip()`-damaged payload is exactly repairable without its objects.**
+  Restoring the tail either rebuilds the recorded id or it doesn't, so
+  `truncated` is now confirmed rather than inferred, and `repair` notes which
+  way the repair was made. `stripped?` and `--heuristic` remain only for
+  records no commit reaches.
+- **`check` exits 1 when a payload does not record its snapshot** (`truncated`,
+  `divergent`, `damaged`, `stripped?`, `empty-recoverable`,
+  `empty-lost-objects`). `unverified` and `empty-blind` do not fail it.
+- **A payload that rebuilds a different tree is `damaged`**, not `unverified`.
+  The chain reached it, so the claim is checkable and false.
+- **`replay` is `check` over a range** (`--from`/`--to`), keeping its exit
+  status. It used to need the snapshot objects too.
+- **`extract` rebuilds a pruned snapshot** through the same chain, and writes
+  it out only if the chain reproduces the recorded id.
+
+The snapshot objects are still used where they survive, but only to *recover*
+the content of a record already found defective.
+
+### Fixed
+
+**`check` reported sound records as pruned after a non-ASCII commit message**
+(#10).
+
+The commit-to-tree lookup read `git cat-file --batch` output as text and then
+advanced through it by git's *byte* counts. A commit message containing
+multibyte UTF-8 (`§§`, `—`, `≥`) pushed the read position past the start of
+the next header, so the commit after it in hash order was silently dropped.
+That commit's records then had no base. A non-empty payload was reported
+`unverified`, and an empty one was classified without its base being compared.
+The output is now parsed as bytes, in order.
+
+**An empty payload with an unknown base is no longer called faithful.**
+`empty-consistent` and `empty-blind` both claim the snapshot did not move,
+which is only known when the rebuilt base is the recorded id. Otherwise the
+record is `unverified`.
+
 ## [0.7.0] — 2026-10-28
 
 A minor bump rather than a patch, on the record-schema rule: `contention`'s
