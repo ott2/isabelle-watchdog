@@ -20,22 +20,27 @@ content stays out of the payload.  Treating a corpus as one flat chain
 therefore desynchronises at the first commit.  This tool applies the same rule
 in reverse.
 
-REGENERATION IS THE GROUND TRUTH.  Each record stores `tree`, the object id of
-the snapshot it was computed from, and the base is derivable.  Where both
-objects survive in the repository, the payload is exactly
+THE SNAPSHOT ID IS THE CHECKSUM.  Each record stores `tree`, the id of the
+snapshot it was computed from -- a hash of that snapshot's entire content.
+The recorder built each snapshot as `read-tree HEAD` plus the staged
+allowlist, and stored the full-tree diff between consecutive snapshots.  So
+starting from the record's commit and applying the payloads in order
+(`git apply --cached`, in a scratch index) rebuilds every snapshot, and
+`write-tree` recomputes its id.  A payload is `sound` when it rebuilds the
+recorded id and its hunks are well-formed.
 
-    git diff --no-color -M <base> <tree>
+That rests on the corpus and the commits it names, and on nothing else.  It
+used to rest on the snapshot tree objects themselves (`git diff <base>
+<tree>`, compared with the payload), which nothing references, so `git gc`
+deletes them after two weeks and a record's verdict went from `sound` to
+`unverified` with no change to the record.  Those objects are now consulted
+only to *recover* the content of a record already found defective.  Records
+are out of reach only when their commit is: history rewritten, or not fetched.
 
-so it can be *regenerated* and compared.  That is both the strongest available
-check and the exact repair -- no inference about what was lost, no heuristic
-about what belongs at the end of a hunk.  Git prunes unreferenced objects, so
-this degrades over time; `--heuristic` enables a weaker fallback for records
-whose objects are gone, and `replay` applies the payloads instead, which needs
-no objects beyond an anchor.
-
-Regeneration is NOT byte-stable over time -- see `normalise` -- so the
-comparison canonicalises the one field that drifts, and a repair appends only
-the missing tail rather than overwriting the record.
+Regeneration is NOT byte-stable over time -- see `normalise` -- so where a
+repair does regenerate, the comparison canonicalises the one field that
+drifts, and a repair appends only the missing tail rather than overwriting
+the record.
 
 TWO INDEPENDENT AXES.  *Payload integrity* asks whether the diff faithfully
 records what the snapshot saw; *capture coverage* asks whether the snapshot saw
@@ -45,31 +50,42 @@ the whole edit, so empty payloads are judged on coverage, never on bytes.
 
 DEFECT CLASSES (`check`):
 
-  sound              payload regenerates identically.
-  truncated          the stored payload is a strict *prefix* of the regenerated
-                     one -- the signature of a diff passed through `.strip()`,
-                     which eats the trailing newline and any trailing run of
+  sound              payload rebuilds the recorded snapshot id from its base,
+                     and its hunks are well-formed.
+  truncated          the signature of a diff passed through `.strip()`, which
+                     eats the trailing newline and any trailing run of
                      whitespace-only context lines (a blank source line is a
-                     context line holding a single space).  Exactly repairable.
-  divergent          differs from the regenerated payload other than by
-                     truncation.  Repairable by regeneration, but report it:
-                     it means something other than the known `.strip()` bug.
-  unverified         structurally well-formed, but the objects needed to confirm
-                     the content have been pruned.  Deliberately NOT called
-                     sound: hunk accounting cannot see a lost `+`/`-` line that
-                     leaves the counts balanced.
+                     context line holding a single space).  Exactly
+                     repairable: either the stored payload is a prefix of a
+                     regeneration, or restoring that tail rebuilds the
+                     recorded id -- which needs no snapshot object at all.
+  divergent          does not rebuild its snapshot, and differs from a
+                     regeneration other than by truncation.  Repairable by
+                     regeneration while the snapshot object survives, but
+                     report it: it means something other than the `.strip()`
+                     bug.
+  unverified         no chain of payloads from a commit reaches the record: its
+                     commit is not in the repository's history, or an earlier
+                     record in the same commit's run did not rebuild and its
+                     content is unknown.  The detail says which.  Deliberately
+                     NOT called sound: hunk accounting cannot see a lost
+                     `+`/`-` line that leaves the counts balanced.
   stripped?          as `unverified`, but the final hunk body is short by an
                      equal number of old and new lines, so whole trailing
                      context lines are missing.  Repairable only under
                      `--heuristic`, and only as blank lines.
-  damaged            hunk body short by an unequal number -- a `+`/`-` line went
-                     missing, which `.strip()` cannot do.  NOT repairable;
-                     guessing the content would be fabrication.
-  empty-consistent   empty payload and the snapshot tree equals the base.
+  damaged            does not rebuild its snapshot and cannot be repaired: a
+                     hunk body short by an unequal number (a `+`/`-` line went
+                     missing, which `.strip()` cannot do), or a payload that
+                     rebuilds some other tree with no object to regenerate
+                     from.  Guessing the content would be fabrication.
+  empty-consistent   empty payload, and the rebuilt base is the recorded
+                     snapshot id.
                      Nothing changed -- a plain rebuild with no source edits,
                      not a defect.
-  empty-recoverable  empty payload but the snapshot tree differs from the base.
-                     Fully recoverable by regeneration.
+  empty-recoverable  empty payload but the snapshot id differs from the rebuilt
+                     base.  Recoverable by regeneration while the snapshot
+                     object survives; `empty-lost-objects` once it does not.
   empty-blind        empty payload, snapshot tree unchanged, yet the outcome
                      flips between `fail` and `ok`.  A prover is deterministic
                      on identical sources, so the sources must have changed and
@@ -101,7 +117,7 @@ win outright; only the last can be ambiguous.  See corpus.py.
 Usage:
     trajectory check    [CORPUS] [--repo PATH]
     trajectory repair   [CORPUS] [--repo PATH] [--apply] [--heuristic]
-    trajectory replay   [CORPUS] [--repo PATH] [--from N] [--to N]
+    trajectory replay   [CORPUS] [--repo PATH] [--from N] [--to N]   (check, over a range)
     trajectory extract  [CORPUS] N DEST [--repo PATH]
     trajectory list     [CORPUS] [-n N] [--all]
     trajectory show     [CORPUS] BUILD_ID [--full]
@@ -121,10 +137,12 @@ import argparse
 import collections
 import importlib
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from . import __version__
@@ -132,7 +150,7 @@ from . import corpus
 
 HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
 
-# The subcommands that read payloads back out of the object store, and so
+# The subcommands that rebuild snapshots from the project's commits, and so
 # genuinely need `--repo`.  The rest read the corpus alone; requiring a
 # repository of them made a reader of a shared or archived corpus supply one
 # it had no reason to have.
@@ -142,6 +160,8 @@ NOTE_REGENERATED = ("payload restored from a re-diff of the recorded base and "
                     "snapshot tree objects; only the lost tail was appended")
 NOTE_HEURISTIC = ("trailing blank context lines restored from the hunk header; the tree "
                   "objects were unavailable, so this is inferred rather than regenerated")
+NOTE_VERIFIED_TAIL = ("final newline and trailing blank context lines restored; "
+                      "the result rebuilds the recorded snapshot tree id exactly")
 
 
 # --------------------------------------------------------------------------- git
@@ -162,29 +182,41 @@ def have_objects(repo: Path, ids) -> set[str]:
 
 
 def head_trees(repo: Path, commits) -> dict[str, str]:
-    """commit id -> its tree id, in one batch call."""
+    """commit id -> its tree id, in one batch call.
+
+    Parsed as **bytes**, because the size in each `--batch` header is a byte
+    count.  Walking a decoded string by it overshoots by one character per
+    surplus byte of UTF-8 in the commit message, and the search for the next
+    header then skipped that commit.  The commit dropped out of the result, and
+    `classify` reported its records as having lost their objects (#10).
+
+    The stream is consumed in order, one header at a time, rather than
+    searched: git answers every query line in input order, either
+    `<id> <type> <size>` plus body, or `<id> missing` / `<id> ambiguous`.
+    """
     commits = sorted({c for c in commits if c})
     if not commits:
         return {}
-    q = git(repo, ["cat-file", "--batch"], input="\n".join(commits) + "\n")
-    out, stream, pos = {}, q.stdout, 0
+    stream = subprocess.run(["git", "-C", str(repo), "cat-file", "--batch"],
+                            input=("\n".join(commits) + "\n").encode(),
+                            capture_output=True).stdout
+    out, pos = {}, 0
     for c in commits:
-        idx = stream.find(f"{c} commit ", pos)
-        if idx < 0:
+        nl = stream.find(b"\n", pos)
+        if nl < 0:
+            break
+        header = stream[pos:nl].split()
+        pos = nl + 1
+        if len(header) != 3:            # missing, ambiguous: no body follows
             continue
-        nl = stream.index("\n", idx)
-        size = int(stream[idx:nl].split()[2])
-        body = stream[nl + 1: nl + 1 + size]
-        m = re.match(r"tree ([0-9a-f]{40})", body)
-        if m:
-            out[c] = m.group(1)
-        pos = nl + 1 + size
+        size = int(header[2])
+        body = stream[pos:pos + size]
+        pos += size + 1                 # the body is followed by one LF
+        if header[1] == b"commit":
+            m = re.match(rb"tree ([0-9a-f]{40,64})", body)
+            if m:
+                out[c] = m.group(1).decode()
     return out
-
-
-def regenerate(repo: Path, base: str, tree: str) -> str | None:
-    p = git(repo, ["diff", "--no-color", "-M", base, tree])
-    return p.stdout if p.returncode == 0 else None
 
 
 INDEX_LINE = re.compile(r"(?m)^index ([0-9a-f]+)\.\.([0-9a-f]+)")
@@ -240,97 +272,271 @@ def hunk_shortfalls(diff: str) -> list[tuple[str, int, int]]:
     return out
 
 
-def resolve_bases(records: list[dict], repo: Path) -> list[str | None]:
-    """The base tree each record's diff was computed against (build_record's rule)."""
-    trees = head_trees(repo, [r.get("git_head") for r in records])
-    bases, last_tree, last_head = [], None, None
-    for rec in records:
-        head = rec.get("git_head")
-        bases.append(trees.get(head) if (last_tree is None or last_head != head) else last_tree)
-        last_tree, last_head = rec.get("tree"), head
-    return bases
+class Reconstruction:
+    """Snapshots rebuilt from a commit and the payloads after it.
+
+    The recorder made each snapshot as `read-tree HEAD`, stage the allowlist,
+    `write-tree`, and stored the full-tree diff between consecutive snapshots.
+    So from the commit's tree, `git apply --cached` of each payload in turn
+    rebuilds every snapshot, and `write-tree` recomputes its id -- a hash of
+    the whole snapshot's content, which the record already carries as `tree`.
+
+    Everything happens in a scratch index and a scratch object directory that
+    reads the project's store through `alternates`, so nothing is written to
+    the project, and no working tree is involved: `.gitignore` and
+    `export-ignore` never get a say in what the snapshot contains.
+    """
+
+    def __init__(self, repo: Path):
+        self.repo = repo
+        common = git(repo, ["rev-parse", "--git-common-dir"]).stdout.strip()
+        self.dir = Path(tempfile.mkdtemp(prefix="trajectory-"))
+        (self.dir / "objects").mkdir()
+        self.env = {**os.environ,
+                    "GIT_INDEX_FILE": str(self.dir / "index"),
+                    "GIT_OBJECT_DIRECTORY": str(self.dir / "objects"),
+                    "GIT_ALTERNATE_OBJECT_DIRECTORIES":
+                        str((Path(repo) / common / "objects").resolve())}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def run(self, args: list[str], **kw) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "-C", str(self.repo), *args],
+                              capture_output=True, text=True, env=self.env, **kw)
+
+    def load(self, tree: str) -> bool:
+        return self.run(["read-tree", tree]).returncode == 0
+
+    def apply(self, diff: str) -> tuple[str | None, str]:
+        """Apply `diff` to the index; the resulting tree id, or None and why."""
+        p = self.run(["apply", "--cached", "--whitespace=nowarn", "-"],
+                     input=diff if diff.endswith("\n") else diff + "\n")
+        if p.returncode:
+            return None, (p.stderr.strip().splitlines() or ["git apply failed"])[0]
+        return self.run(["write-tree"]).stdout.strip() or None, ""
+
+    def diff(self, base: str, tree: str) -> str | None:
+        p = self.run(["diff", "--no-color", "-M", base, tree])
+        return p.stdout if p.returncode == 0 else None
+
+    def materialise(self, tree: str, dest: Path) -> int:
+        """Write `tree` out as files, from `ls-tree` + `cat-file` rather than
+        `git archive`, which would silently drop anything `export-ignore`d."""
+        listing = self.run(["ls-tree", "-r", tree]).stdout.splitlines()
+        for line in listing:
+            meta, path = line.split("\t", 1)
+            _mode, kind, oid = meta.split()
+            if kind != "blob":
+                continue
+            out = dest / path
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(subprocess.run(
+                ["git", "-C", str(self.repo), "cat-file", "blob", oid],
+                capture_output=True, env=self.env).stdout)
+        return len(listing)
 
 
-def classify(records: list[dict], repo: Path, verbose: bool = False) -> list[dict]:
-    """One verdict per record, using regeneration wherever the objects survive."""
-    bases = resolve_bases(records, repo)
-    known = have_objects(repo, [r.get("tree") for r in records] + bases)
-    verdicts = []
-    for i, rec in enumerate(records):
-        stored = rec.get("diff") or ""
-        base, tree = bases[i], rec.get("tree")
-        v = {"i": i, "outcome": rec.get("outcome"), "base": base, "tree": tree}
-        regen = (regenerate(repo, base, tree)
-                 if base in known and tree in known else None)
+def starts_segment(records: list[dict], i: int) -> bool:
+    """Whether record `i` was diffed against its commit's tree rather than
+    against the previous attempt's snapshot (build_record's re-baseline rule)."""
+    if i == 0:
+        return True
+    prev = records[i - 1]
+    return prev.get("tree") is None or prev.get("git_head") != records[i].get("git_head")
 
-        # Payload integrity and capture coverage are orthogonal.  A record whose
-        # snapshot never moved has a *faithful* empty payload -- the recorder
-        # did its job -- and yet may still have missed the edit entirely, if the
-        # file being edited was outside the snapshot's allowlist.  Regeneration
-        # can only ever certify the first; the outcome flip is what detects the
-        # second, so an empty payload is judged on coverage, never on bytes.
-        if not stored.strip():
-            if regen is not None and regen.strip():
-                v["class"] = "empty-recoverable"
-                v["repair"] = regen
-                v["detail"] = f"{len(regen.splitlines())} lines recoverable"
-            elif regen is None and base is not None and tree is not None and base != tree:
-                v["class"] = "empty-lost-objects"
-            else:
-                prev = records[i - 1] if i else None
-                oa = prev.get("outcome") if prev else None
-                ob = rec.get("outcome")
-                if prev and oa != ob and "timeout" not in (oa, ob):
-                    v["class"] = "empty-blind"
-                    v["detail"] = f"{oa} -> {ob} with an unchanged snapshot"
-                else:
-                    v["class"] = "empty-consistent"
-        elif regen is not None:
-            ns, nr = normalise(stored), normalise(regen)
-            if ns == nr:
-                v["class"] = "sound"
-            elif nr.startswith(ns):
-                # Append only what was lost, so the record keeps its original
-                # abbreviations and every historically accurate byte.
-                v["class"] = "truncated"
-                v["repair"] = stored + nr[len(ns):]
-                v["detail"] = f"{len(nr) - len(ns)} byte(s) lost from the tail"
-            else:
-                v["class"] = "divergent"
-                v["repair"] = regen
-                v["detail"] = f"stored {len(stored)}B, regenerated {len(regen)}B"
-        else:
-            # The objects have been pruned, so the payload can only be judged
-            # against itself.  Never call that `sound`: hunk accounting cannot
-            # see a lost `+`/`-` line that leaves the counts balanced.
-            v["objects"] = False
-            short = hunk_shortfalls(stored)
+
+def restore_tail(diff: str, n: int) -> str:
+    """`diff` with its final newline and `n` blank context lines restored --
+    what `.strip()` removes, and so the shape of its repair."""
+    return (diff if diff.endswith("\n") else diff + "\n") + " \n" * n
+
+
+def tail_shortfall(diff: str) -> int | None:
+    """How many blank context lines `.strip()` could have taken from `diff`:
+    0 if only the final newline is missing, None if the damage is not that
+    shape (an unequal shortfall, or one in more than one hunk), and also None
+    for a payload with no defect of the kind at all."""
+    short = hunk_shortfalls(diff)
+    if not short:
+        return None if diff.endswith("\n") else 0
+    if len(short) == 1 and short[0][1] == short[0][2]:
+        return short[0][1]
+    return None
+
+
+def _chain(records: list[dict], repo: Path, rc: Reconstruction,
+           lo: int = 0, hi: int | None = None):
+    """Yield one verdict per record in records[lo..hi]; `lo` must start a segment.
+
+    A verdict rests on the corpus and the commits it names, and on nothing
+    else.  Snapshot tree objects are consulted only to *recover* content for a
+    record already found defective -- never to decide whether one is sound --
+    so a verdict does not change when `git gc` prunes them.
+    """
+    hi = len(records) - 1 if hi is None else hi
+    heads = head_trees(repo, [records[i].get("git_head") for i in range(lo, hi + 1)
+                              if starts_segment(records, i)])
+    stored = have_objects(repo, [records[i].get("tree") for i in range(lo, hi + 1)])
+    state, why = None, ""
+    for i in range(lo, hi + 1):
+        rec = records[i]
+        head, tree, diff = rec.get("git_head"), rec.get("tree"), rec.get("diff") or ""
+        if starts_segment(records, i):
+            state = heads.get(head)
+            if state is None or not rc.load(state):
+                state = None
+                why = (f"commit {head[:12]} is not in this repository's history"
+                       if head else "the record names no git_head")
+        v = {"i": i, "outcome": rec.get("outcome"), "base": state, "tree": tree}
+
+        if state is None:
+            # Nothing reaches this record from a commit, so the payload can
+            # only be judged against itself.  Never call that `sound`: hunk
+            # accounting cannot see a lost `+`/`-` line that leaves the counts
+            # balanced.
+            short = hunk_shortfalls(diff) if diff.strip() else []
             if not short:
-                v["class"] = "unverified"
+                v["class"], v["detail"] = "unverified", why
             elif all(a == b for _, a, b in short) and len(short) == 1:
                 v["class"] = "stripped?"
                 v["detail"] = f"{short[0][1]} trailing context line(s) missing"
             else:
                 v["class"] = "damaged"
                 v["detail"] = "; ".join(f"{h}: -{a}/+{b}" for h, a, b in short)
-        verdicts.append(v)
-    return verdicts
+            yield v
+            continue
+
+        if tree is None:
+            v["class"], v["detail"] = "unverified", "no snapshot tree recorded"
+            state, why = None, f"follows record {i}, which records no snapshot tree"
+            yield v
+            continue
+
+        # Payload integrity and capture coverage are orthogonal.  A record
+        # whose snapshot never moved has a *faithful* empty payload -- the
+        # recorder did its job -- and yet may still have missed the edit
+        # entirely, if the file being edited was outside the snapshot's
+        # allowlist.  Reconstruction can only ever certify the first; the
+        # outcome flip is what detects the second.
+        if not diff.strip():
+            if state == tree:
+                prev = records[i - 1] if i else None
+                oa, ob = (prev.get("outcome") if prev else None), rec.get("outcome")
+                if prev and oa != ob and "timeout" not in (oa, ob):
+                    v["class"] = "empty-blind"
+                    v["detail"] = f"{oa} -> {ob} with an unchanged snapshot"
+                else:
+                    v["class"] = "empty-consistent"
+                yield v
+                continue
+            regen = rc.diff(state, tree) if tree in stored else None
+            if regen and regen.strip():
+                v["class"], v["repair"] = "empty-recoverable", regen
+                v["detail"] = f"{len(regen.splitlines())} lines recoverable"
+            else:
+                v["class"] = "empty-lost-objects"
+                v["detail"] = "the snapshot moved, but the payload is empty"
+            state, why = _carry(rc, tree, i, regen is not None)
+            yield v
+            continue
+
+        # Sound means both halves: the payload rebuilds the recorded id, and
+        # its hunks are well-formed.  `git apply` accepts a payload that went
+        # through `.strip()` and rebuilds the right tree from it, so the id
+        # alone would certify a payload whose headers promise lines its body
+        # no longer has.
+        got, err = rc.apply(diff)
+        short = hunk_shortfalls(diff)
+        if got == tree and not short and diff.endswith("\n"):
+            v["class"], state = "sound", tree
+            yield v
+            continue
+
+        # A defect, established by the chain alone.  What follows decides only
+        # how it can be repaired -- and whether the content of this snapshot is
+        # still known by its id, which is what lets the chain go on past it.
+        base, known = state, got == tree
+        regen = rc.diff(base, tree) if tree in stored else None
+        if regen is not None:
+            ns, nr = normalise(diff), normalise(regen)
+            if nr.startswith(ns):
+                # Append only what was lost, so the record keeps its original
+                # abbreviations and every historically accurate byte.
+                v["class"], v["repair"] = "truncated", diff + nr[len(ns):]
+                v["detail"] = f"{len(nr) - len(ns)} byte(s) lost from the tail"
+            else:
+                v["class"], v["repair"] = "divergent", regen
+                v["detail"] = f"stored {len(diff)}B, regenerated {len(regen)}B"
+            known = True
+        elif (n := tail_shortfall(diff)) is not None and rc.load(base) \
+                and rc.apply(restore_tail(diff, n))[0] == tree:
+            # The `.strip()` repair, confirmed: with the tail restored the
+            # payload rebuilds exactly the recorded snapshot id, so the repair
+            # is no longer an inference.
+            v["class"], v["repair"] = "truncated", restore_tail(diff, n)
+            v["repair_note"] = NOTE_VERIFIED_TAIL
+            v["detail"] = (f"final newline and {n} trailing context line(s) lost; "
+                           "restoring them rebuilds the recorded snapshot")
+            known = True
+        else:
+            failed = err or f"rebuilds tree {(got or '?')[:12]}, not the recorded {tree[:12]}"
+            v["class"] = "damaged"
+            v["detail"] = ("; ".join(f"{h}: -{a}/+{b}" for h, a, b in short)
+                           if short else f"does not reproduce its snapshot: {failed}")
+        state, why = _carry(rc, tree, i, known)
+        yield v
+
+
+def _carry(rc: Reconstruction, tree: str, i: int, known: bool):
+    """The chain's state after a defective record `i`.
+
+    If the snapshot's content is still known -- rebuilt to its id, or present
+    as an object -- the next record has an exact base and the chain goes on.
+    Otherwise everything after it in this commit's run is out of reach."""
+    if known and rc.load(tree):
+        return tree, ""
+    return None, f"follows record {i}, whose payload did not reproduce its snapshot"
+
+
+def classify(records: list[dict], repo: Path, verbose: bool = False) -> list[dict]:
+    """One verdict per record, by rebuilding each snapshot from its commit."""
+    with Reconstruction(repo) as rc:
+        return list(_chain(records, repo, rc))
 
 
 CLEAN = ("sound", "empty-consistent")
 EXACT = ("truncated", "divergent", "empty-recoverable")
 UNRECOVERABLE = ("damaged", "empty-blind", "empty-lost-objects")
 
-# `unverified` is neither clean nor broken -- the objects needed to judge it
-# are gone.  It is reported separately so a corpus never looks healthier than
-# the evidence supports.
+# The records whose snapshot was rebuilt exactly -- what `extract` can write out.
+REBUILT = ("sound", "empty-consistent", "empty-blind")
+
+# Payloads that do not faithfully record their snapshot.  `empty-blind` is not
+# among them: its payload is faithful, it is the capture that missed the edit.
+PAYLOAD_DEFECTS = ("truncated", "divergent", "empty-recoverable", "stripped?",
+                   "damaged", "empty-lost-objects")
+
+# `unverified` is neither clean nor broken -- no chain from a commit reaches
+# it.  It is reported separately so a corpus never looks healthier than the
+# evidence supports.
 UNJUDGED = ("unverified",)
 
 
 # ------------------------------------------------------------------- subcommands
 
 def cmd_check(records, repo, args) -> int:
+    """Report every verdict; exit 1 if any payload fails to record its snapshot.
+
+    `unverified` and `empty-blind` do not fail it: the first is unjudged, the
+    second a faithful payload of a capture that missed an edit."""
     verdicts = classify(records, repo)
+    lo = getattr(args, "start", None) or 0
+    hi = getattr(args, "stop", None)
+    verdicts = [v for v in verdicts if v["i"] >= lo and (hi is None or v["i"] <= hi)]
     counts = collections.Counter(v["class"] for v in verdicts)
     shown = 0
     for v in verdicts:
@@ -341,7 +547,7 @@ def cmd_check(records, repo, args) -> int:
         shown += 1
     if shown > 40:
         print(f"  … and {shown - 40} more")
-    print(f"\n{len(records)} records:")
+    print(f"\n{len(verdicts)} records:")
     for k, n in counts.most_common():
         print(f"  {n:>5}  {k}")
     exact = sum(counts[k] for k in EXACT)
@@ -349,12 +555,14 @@ def cmd_check(records, repo, args) -> int:
     lost = sum(counts[k] for k in UNRECOVERABLE)
     unjudged = sum(counts[k] for k in UNJUDGED)
     if exact:
-        print(f"\n{exact} exactly repairable by regeneration: `repair --apply`.")
+        print(f"\n{exact} exactly repairable: `repair --apply`.")
     if heur:
-        print(f"{heur} repairable only by inference (objects gone): add `--heuristic`.")
+        print(f"{heur} repairable only by inference (no commit reaches them): add `--heuristic`.")
     if unjudged:
-        print(f"{unjudged} unverifiable -- structurally well-formed, but the tree "
-              "objects needed to confirm the content have been pruned.")
+        print(f"{unjudged} unverified -- well-formed, but no chain of payloads from a "
+              "commit reaches them:")
+        for line in _unjudged_causes(v for v in verdicts if v["class"] in UNJUDGED):
+            print(f"  {line}")
     if counts["empty-blind"]:
         blind = [v for v in verdicts if v["class"] == "empty-blind"]
         old = sum(1 for v in blind
@@ -383,7 +591,30 @@ def cmd_check(records, repo, args) -> int:
                   "-- `trajectory show` on the flip says which files changed.")
     if lost - counts["empty-blind"]:
         print(f"{lost - counts['empty-blind']} unrecoverable for other reasons.")
-    return 0
+    return 1 if any(counts[k] for k in PAYLOAD_DEFECTS) else 0
+
+
+def _unjudged_causes(verdicts) -> list[str]:
+    """Why each unverified record is out of reach, grouped, most common first."""
+    anchors, follows, other = collections.Counter(), 0, collections.Counter()
+    for v in verdicts:
+        d = v.get("detail", "")
+        if d.endswith("is not in this repository's history"):
+            anchors[d.split()[1]] += 1
+        elif d.startswith("follows record"):
+            follows += 1
+        else:
+            other[d] += 1
+    out = []
+    if anchors:
+        out.append(f"{sum(anchors.values())} under {len(anchors)} commit(s) not in this "
+                   "repository's history -- rewritten, or not fetched here: "
+                   + ", ".join(sorted(anchors)))
+    if follows:
+        out.append(f"{follows} after a record whose payload did not reproduce its "
+                   "snapshot -- repair that one and check again")
+    out.extend(f"{n} {d}" for d, n in other.most_common())
+    return out
 
 
 def cmd_repair(records, repo, args) -> int:
@@ -394,13 +625,13 @@ def cmd_repair(records, repo, args) -> int:
         if v["class"] in EXACT:
             before = len(rec.get("diff") or "")
             rec["diff"] = v["repair"]
-            rec["diff_repaired"] = NOTE_REGENERATED
+            rec["diff_repaired"] = v.get("repair_note", NOTE_REGENERATED)
             print(f"  {v['i']:>4} [{v['outcome']:>7}]  {v['class']:<18} "
                   f"{before} -> {len(v['repair'])} bytes")
             changed.append(v["i"])
         elif v["class"] == "stripped?" and args.heuristic:
             n = hunk_shortfalls(rec["diff"])[0][1]
-            rec["diff"] = rec["diff"] + "\n" + "\n".join(" " for _ in range(n)) + "\n"
+            rec["diff"] = restore_tail(rec["diff"], n)
             rec["diff_repaired"] = NOTE_HEURISTIC
             print(f"  {v['i']:>4} [{v['outcome']:>7}]  stripped?          "
                   f"inferred {n} trailing context line(s)")
@@ -464,68 +695,13 @@ def git_safety_net(corpus_path: Path) -> Path | None:
 
 
 def cmd_replay(records, repo, args) -> int:
-    """Apply each payload to its base and check the result -- an independent
-    route that does not assume the payload equals a regeneration.
+    """`check`, for a range of records.
 
-    Verification is per file rather than whole-tree: `git archive` honours
-    `export-ignore` and `git add -A` honours `.gitignore`, so materialising a
-    whole tree and re-hashing it is unreliable in a repo that uses either.
-    Comparing the blob of each touched path against the recorded tree is exact
-    and costs only the paths the payload actually mentions."""
-    bases = resolve_bases(records, repo)
-    known = have_objects(repo, [r.get("tree") for r in records] + bases)
-    lo = args.start or 0
-    hi = args.stop if args.stop is not None else len(records) - 1
-    work = Path(subprocess.run(["mktemp", "-d"], capture_output=True,
-                               text=True).stdout.strip())
-    try:
-        ok = bad = skipped = 0
-        for i in range(lo, min(hi + 1, len(records))):
-            rec, base, tree = records[i], bases[i], records[i].get("tree")
-            diff = rec.get("diff") or ""
-            if not diff.strip():
-                continue
-            if base not in known or tree not in known:
-                skipped += 1
-                continue
-            pre, post = paths_in_diff(diff)
-            for child in work.iterdir():
-                shutil.rmtree(child) if child.is_dir() else child.unlink()
-            for p in pre:
-                blob = git(repo, ["cat-file", "blob", f"{base}:{p}"])
-                if blob.returncode == 0:
-                    dest = work / p
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    dest.write_text(blob.stdout)
-            patch = work / ".patch"
-            patch.write_text(diff if diff.endswith("\n") else diff + "\n")
-            res = subprocess.run(["git", "apply", "--whitespace=nowarn", "-p1", ".patch"],
-                                 cwd=work, capture_output=True, text=True)
-            patch.unlink(missing_ok=True)
-            if res.returncode != 0:
-                first = (res.stderr.strip().splitlines() or ["?"])[0]
-                print(f"  {i:>4} [{rec.get('outcome'):>7}]: apply failed -- {first}")
-                bad += 1
-                continue
-            mismatched = []
-            for p in post:
-                want = git(repo, ["rev-parse", f"{tree}:{p}"]).stdout.strip()
-                f = work / p
-                got = subprocess.run(["git", "hash-object", str(f)], capture_output=True,
-                                     text=True).stdout.strip() if f.exists() else None
-                if want != got:
-                    mismatched.append(p)
-            if mismatched:
-                print(f"  {i:>4} [{rec.get('outcome'):>7}]: blob mismatch at "
-                      + ", ".join(sorted(mismatched)))
-                bad += 1
-            else:
-                ok += 1
-        print(f"\n{ok} payloads reconstruct their recorded blobs; "
-              f"{bad} failed, {skipped} skipped (objects unavailable).")
-        return 1 if bad else 0
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
+    `replay` used to be the second route -- apply the payloads instead of
+    re-diffing -- but it needed the snapshot objects too.  Applying from the
+    commit is now what `check` does for every record, so the two are one
+    verification; this keeps the name, the range and the exit status."""
+    return cmd_check(records, repo, args)
 
 
 FILE_HEADER = re.compile(r"^\+\+\+ b/(.*)$")
@@ -783,28 +959,29 @@ def paths_in_diff(diff: str) -> tuple[set[str], set[str]]:
 def cmd_extract(records, repo, args) -> int:
     """Materialise the snapshot of one record, faithfully.
 
-    Written out from `ls-tree` + `cat-file` rather than `git archive`, which
-    would silently drop anything marked `export-ignore`."""
+    From the tree object if it survives, else rebuilt from its commit and the
+    payloads since -- the same chain `check` verifies, and only when that chain
+    reproduces the recorded tree id, so what is written out is the snapshot and
+    not a guess at it."""
     n = int(args.n)
     tree = records[n].get("tree")
-    if not tree or tree not in have_objects(repo, [tree]):
-        print(f"record {n} has no surviving tree object", file=sys.stderr)
-        return 1
-    dest = Path(args.dest)
-    if dest.exists():
-        shutil.rmtree(dest)
-    dest.mkdir(parents=True)
-    listing = git(repo, ["ls-tree", "-r", tree]).stdout.splitlines()
-    for line in listing:
-        meta, path = line.split("\t", 1)
-        _mode, kind, oid = meta.split()
-        if kind != "blob":
-            continue
-        out = dest / path
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_bytes(subprocess.run(["git", "-C", str(repo), "cat-file", "blob", oid],
-                                       capture_output=True).stdout)
-    print(f"record {n} [{records[n].get('outcome')}]: {len(listing)} paths -> {dest}")
+    with Reconstruction(repo) as rc:
+        if not tree or tree not in have_objects(repo, [tree]):
+            lo = n
+            while not starts_segment(records, lo):
+                lo -= 1
+            v = list(_chain(records, repo, rc, lo, n))[-1]
+            if v["class"] not in REBUILT:
+                why = v.get("detail") or v["class"]
+                print(f"record {n} cannot be rebuilt ({v['class']}: {why})",
+                      file=sys.stderr)
+                return 1
+        dest = Path(args.dest)
+        if dest.exists():
+            shutil.rmtree(dest)
+        dest.mkdir(parents=True)
+        count = rc.materialise(tree, dest)
+    print(f"record {n} [{records[n].get('outcome')}]: {count} paths -> {dest}")
     return 0
 
 
@@ -836,9 +1013,9 @@ GROUPS = (
 )
 
 HELP = {
-    "check":    "classify every record (read-only)",
-    "repair":   "regenerate repairable payloads",
-    "replay":   "apply payloads and verify the resulting blobs",
+    "check":    "rebuild every snapshot from its commit and compare (read-only)",
+    "repair":   "restore the payloads check found exactly repairable",
+    "replay":   "check, for a range of records",
     "extract":  "write one record's snapshot to a directory",
     "list":     "recent attempts, one line each",
     "show":     "full record + the attempt's diff",

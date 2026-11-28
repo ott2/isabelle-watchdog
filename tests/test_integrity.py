@@ -1,12 +1,12 @@
 """The integrity readers: check, repair, replay, extract.
 
-The claim these rest on is that a payload is exactly
-`git diff --no-color -M <base> <tree>` for trees the record names, so it can
-be regenerated and compared.  That is both the strongest available check and
-the exact repair -- no inference about what was lost.  A test of it therefore
-has to use a *real* corpus over a *real* object store, which the `trajectory`
-fixture provides; synthetic records would only ever confirm that the code
-agrees with itself.
+The claim these rest on is that applying the payloads in order, from the
+commit each run started at, rebuilds every snapshot -- and each record names
+its snapshot's tree id, which is a hash of its content.  A test of it
+therefore has to use a *real* corpus over a *real* object store, which the
+`trajectory` fixture provides; synthetic records would only ever confirm that
+the code agrees with itself.  `pruned` is the same store after `git gc`, the
+state every real project reaches.
 
 The defect classes are then produced by damaging copies of that corpus in the
 specific ways the wild produces: a payload through `.strip()`, a payload
@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import copy
 import json
+import shutil
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -143,13 +145,34 @@ def test_each_payload_is_anchored_where_the_recorder_anchored_it(corpus, traject
     A consumer that treats the corpus as one flat chain desynchronises at the
     first commit -- and this corpus has one, between records 1 and 2.
     """
-    bases = T.resolve_bases(corpus, trajectory.root)
+    bases = [v["base"] for v in T.classify(corpus, trajectory.root)]
     # Within a run, the base is the previous attempt's snapshot.
     assert bases[1] == corpus[0]["tree"]
     assert bases[3] == corpus[2]["tree"]
     # Across the commit, it is the new HEAD's tree -- not record 1's snapshot.
     head_tree = trajectory.repo.git("rev-parse", f"{corpus[2]['git_head']}^{{tree}}")
     assert bases[2] == head_tree != corpus[1]["tree"]
+
+
+@pytest.mark.slow
+def test_a_non_ascii_commit_message_does_not_lose_the_next_commit(repo):
+    """#10.  `cat-file --batch` sizes its bodies in bytes.  Walking a decoded
+    string by them overshoots one character per surplus UTF-8 byte, and the
+    search for the next header then skipped that commit.  Its records lost
+    their base and were reported as having lost their objects.
+
+    Every commit carries "§§" and "—" (well past the one surplus byte that
+    happened to survive), and an id that does not exist sits among them,
+    because `missing` answers have no body and the parse must not lose its
+    place over them either.
+    """
+    commits = []
+    for k in range(4):
+        repo.write("f", f"{k}\n")
+        commits.append(repo.commit(f"step {k} — sections §§ 1-2"))
+    absent = "0" * 40
+    trees = T.head_trees(repo.root, commits + [absent])
+    assert trees == {c: repo.git("rev-parse", f"{c}^{{tree}}") for c in commits}
 
 
 # --------------------------------------------------------------- healthy corpus
@@ -284,17 +307,101 @@ def test_a_timeout_flip_is_not_read_as_blindness(corpus, trajectory):
     assert verdicts(corpus, trajectory)[4] == "empty-consistent"
 
 
-@pytest.mark.slow
-def test_a_pruned_object_leaves_a_payload_unverified_never_sound(corpus,
-                                                                 trajectory):
-    """Deliberately not called sound.
+@pytest.fixture
+def pruned(trajectory, tmp_path):
+    """A copy of the recorded repository after `git gc` has done what it does
+    to a real one: every snapshot tree nothing points at is gone.
 
-    Hunk accounting cannot see a lost `+`/`-` line that leaves the counts
-    balanced, so with the objects gone the payload can only be judged against
-    itself -- and the tool says so rather than certifying it.
-    """
+    Asserted rather than assumed, because a gc that pruned nothing would make
+    every test below pass for the old reason."""
+    root = tmp_path / "pruned"
+    shutil.copytree(trajectory.root, root, symlinks=True)
+    for args in (["reflog", "expire", "--expire=now", "--all"],
+                 ["gc", "-q", "--prune=now"]):
+        subprocess.run(["git", "-C", str(root), *args], check=True,
+                       capture_output=True)
+    trees = {r["tree"] for r in trajectory.records}
+    gone = trees - T.have_objects(root, trees)
+    assert trajectory.records[0]["tree"] in gone, "gc pruned nothing"
+    return root
+
+
+@pytest.mark.slow
+def test_pruned_snapshots_do_not_change_a_single_verdict(corpus, trajectory,
+                                                         pruned):
+    """The point of rebuilding from the commit (0.8.0).  A verdict rests on
+    the corpus and the commits it names, so `git gc` -- which deletes the
+    recorder's snapshot trees by design -- cannot move one."""
+    assert ({v["i"]: v["class"] for v in T.classify(corpus, pruned)}
+            == verdicts(corpus, trajectory))
+
+
+@pytest.mark.slow
+def test_a_stripped_payload_is_exactly_repairable_with_its_objects_gone(
+        corpus, trajectory, pruned):
+    """`.strip()` repair used to be an inference once the objects were gone.
+    The recorded tree id makes it checkable: the restored payload either
+    rebuilds that id or it does not."""
+    original = corpus[0]["diff"]
+    corpus[0]["diff"] = original.strip()
+    (v,) = [v for v in T.classify(corpus, pruned) if v["i"] == 0]
+    assert v["class"] == "truncated"
+    assert v["repair_note"] == T.NOTE_VERIFIED_TAIL
+    corpus[0]["diff"] = v["repair"]
+    assert {x["i"]: x["class"] for x in T.classify(corpus, pruned)}[0] == "sound"
+
+
+@pytest.mark.slow
+def test_the_chain_carries_on_past_a_defect_whose_content_is_known(corpus,
+                                                                   trajectory):
+    """A truncated payload still rebuilds its snapshot, so the next record has
+    an exact base and is judged as usual -- one defect does not blind the rest
+    of its commit's run."""
+    corpus[0]["diff"] = corpus[0]["diff"].strip()
+    got = verdicts(corpus, trajectory)
+    assert got[0] == "truncated" and got[1] == "sound"
+
+
+@pytest.mark.slow
+def test_a_record_after_an_unrecoverable_defect_is_unverified(corpus, trajectory,
+                                                              pruned):
+    """With its objects gone and its payload not rebuilding, record 0's
+    content is unknown, so record 1 has no base -- and says why."""
+    corpus[0]["diff"] = corpus[0]["diff"].replace("+lemma easy:", "+lemma NOPE:")
+    vs = {v["i"]: v for v in T.classify(corpus, pruned)}
+    assert vs[0]["class"] == "damaged"
+    assert vs[1]["class"] == "unverified"
+    assert vs[1]["detail"].startswith("follows record 0")
+
+
+@pytest.mark.slow
+def test_a_tree_id_the_payload_does_not_rebuild_is_damaged(corpus, trajectory):
+    """Not `unverified`: the chain did reach the record, and the payload
+    rebuilds something else.  With no object to regenerate from, that is a
+    defect nothing can repair."""
     corpus[0]["tree"] = "0" * 40                 # an object that never existed
-    assert verdicts(corpus, trajectory)[0] == "unverified"
+    v = {x["i"]: x for x in T.classify(corpus, trajectory.root)}[0]
+    assert v["class"] == "damaged"
+    assert "not the recorded 000000000000" in v["detail"]
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("flip", [False, True])
+def test_an_empty_payload_with_an_unknown_base_is_unjudged(corpus, trajectory,
+                                                           flip):
+    """#10's second effect.  An empty payload is faithful only if the snapshot
+    is *known* not to have moved, and with the base unresolvable that is not
+    known -- so neither `empty-consistent` nor `empty-blind` may be claimed.
+    The record that heads its commit is the one whose base comes from
+    `git_head`, so pointing that at a missing commit is the case."""
+    corpus[2]["diff"] = ""
+    corpus[2]["git_head"] = "0" * 40
+    if flip:
+        corpus[1]["outcome"], corpus[2]["outcome"] = "fail", "ok"
+    v = {x["i"]: x for x in T.classify(corpus, trajectory.root)}[2]
+    assert v["base"] is None
+    assert v["class"] == "unverified"
+    assert "commit 000000000000 is not in this repository's history" in v["detail"]
 
 
 @pytest.mark.slow
@@ -389,19 +496,12 @@ def test_nothing_to_repair_is_not_an_error(corpus, trajectory, tmp_path, capsys)
 # -------------------------------------------------------------------- replaying
 
 @pytest.mark.slow
-def test_every_payload_reconstructs_the_blobs_it_claims(corpus, trajectory,
-                                                        capsys):
-    """An independent route: apply the patches rather than re-diffing.
-
-    It does not assume the payload equals a regeneration, so it catches a
-    class regeneration cannot -- a payload that compares equal to a *wrong*
-    pair of trees.  Verification is per file because `git archive` honours
-    `export-ignore` and `git add -A` honours `.gitignore`, so re-hashing a
-    whole materialised tree is unreliable.
-    """
-    args = SimpleNamespace(start=None, stop=None)
+def test_replay_is_check_over_a_range(corpus, trajectory, capsys):
+    """Kept for its name, its range and its exit status; the verification is
+    `check`'s, now that applying from the commit is what `check` does."""
+    args = SimpleNamespace(start=1, stop=2)
     assert T.cmd_replay(corpus, trajectory.root, args) == 0
-    assert "0 failed" in capsys.readouterr().out
+    assert "2 records:" in capsys.readouterr().out
 
 
 @pytest.mark.slow
@@ -410,7 +510,7 @@ def test_replay_fails_loudly_on_a_payload_that_does_not_apply(corpus, trajectory
     corpus[0]["diff"] = corpus[0]["diff"].replace("+lemma easy:", "+lemma NOPE:")
     args = SimpleNamespace(start=None, stop=None)
     assert T.cmd_replay(corpus, trajectory.root, args) == 1
-    assert "blob mismatch" in capsys.readouterr().out
+    assert "divergent" in capsys.readouterr().out
 
 
 # ------------------------------------------------------------------ extracting
@@ -434,4 +534,19 @@ def test_extract_declines_when_the_snapshot_is_gone(corpus, trajectory, tmp_path
     corpus[0]["tree"] = None
     args = SimpleNamespace(n="0", dest=str(tmp_path / "out"))
     assert T.cmd_extract(corpus, trajectory.root, args) == 1
-    assert "no surviving tree object" in capsys.readouterr().err
+    assert "cannot be rebuilt" in capsys.readouterr().err
+
+
+@pytest.mark.slow
+def test_extract_rebuilds_a_snapshot_whose_tree_was_pruned(corpus, trajectory,
+                                                          pruned, tmp_path):
+    """The same chain `check` verifies, so what is written out is the
+    snapshot itself: byte-identical to the one extracted before the prune."""
+    before, after = tmp_path / "before", tmp_path / "after"
+    assert T.cmd_extract(corpus, trajectory.root,
+                         SimpleNamespace(n="1", dest=str(before))) == 0
+    assert T.cmd_extract(corpus, pruned,
+                         SimpleNamespace(n="1", dest=str(after))) == 0
+    files = lambda d: {p.relative_to(d): p.read_bytes()
+                       for p in d.rglob("*") if p.is_file()}
+    assert files(after) == files(before)

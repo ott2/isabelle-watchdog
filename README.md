@@ -99,11 +99,13 @@ corpus that scores itself. Because that only holds if the note predates the
 build, the record stores whether it did (`note_pre_build`) rather than
 assuming.
 
-**The corpus can prove its own integrity.** Every payload is exactly
-`git diff --no-color -M <base> <tree>` for trees the record names, so
-`trajectory check` regenerates and compares each one. Where objects survive,
-that is both the strongest available check and the exact repair — no inference
-about what was lost. Defects that cannot be repaired without fabricating
+**The corpus can prove its own integrity.** Every record names the tree id of
+the snapshot it was diffed from, a hash of that snapshot's whole content. So
+`trajectory check` starts from the commit each run began at, applies the
+payloads in order, and confirms that each one rebuilds exactly the id it
+names. That needs only the corpus and the project's history, so it gives the
+same answer after `git gc` has deleted the recorder's throwaway snapshot
+objects as before. Defects that cannot be repaired without fabricating
 content are reported and left alone.
 
 ## Configuration

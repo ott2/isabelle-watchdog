@@ -11,8 +11,9 @@ Two halves that ship together because one calls the other:
     the sources.
 
 Read a corpus with `isabelle_watchdog.trajectory` (the `trajectory` command),
-which both measures it and verifies it -- every payload can be regenerated
-from the tree objects it names, so a corpus can prove its own integrity.
+which both measures it and verifies it -- applying the payloads from the
+commit each run started at rebuilds every snapshot, and each record names its
+snapshot's tree id, so a corpus can prove its own integrity.
 
 The layering runs the way round that is easy to get backwards: the *watchdog*
 is the Isabelle-specific part (it parses Isabelle's progress warnings and

@@ -706,12 +706,56 @@ scripts implemented them:
 - **measuring** — `lengths` `size` `progress` `flips`
 - **auditing** — `audit`, the gateway to `audits/` (below)
 
-Governing principle: **regeneration is the ground truth.** Where both tree
-objects survive, the payload is exactly `git diff --no-color -M <base> <tree>`,
-so it can be regenerated and compared — both the strongest check and the exact
-repair. Defects are classified on two independent axes (payload integrity vs
-capture coverage), and the tool refuses to repair what it would have to
-fabricate (`damaged`, `empty-blind`).
+Governing principle: **the snapshot id is the checksum, and rebuilding is the
+ground truth.** Each record names `tree`, the id of the snapshot its payload
+was diffed into — a hash of that snapshot's entire content. Starting from the
+tree of the commit a run began at, `git apply --cached` of each payload in
+turn (scratch index, scratch object directory reading the project's through
+`alternates`) rebuilds every snapshot, and `write-tree` recomputes its id.
+`sound` is: rebuilds the recorded id, *and* the hunks are well-formed —
+`git apply` accepts a payload that went through `.strip()` and rebuilds the
+right tree from it, so the id alone would certify a malformed payload.
+Defects are classified on two independent axes (payload integrity vs capture
+coverage), and the tool refuses to repair what it would have to fabricate
+(`damaged`, `empty-blind`).
+
+**It used to be regeneration, and that rested on objects git deletes.**
+`check` re-ran `git diff <base> <tree>` and compared — which needs both
+snapshot trees, and the recorder's snapshots are throwaway objects nothing
+references, so `git gc` removes them after `gc.pruneExpire` (two weeks). A
+verdict therefore changed with no change to the record: ndtht reported 1476
+records `unverified … pruned`, and a gc on 2026-09-29 had queued ~1700 of its
+`sound` ones to follow. Rebuilt from their commits, every one of those
+reproduced its recorded content. 222 of them were also pre-0.6.1 `.strip()`
+victims, missing their final newline. They had never been repaired because
+their objects were gone before anyone looked, and they are now exactly
+repairable against their own ids. The
+inline-diff design was adopted to get away from git's object lifecycle, and
+the reader had quietly kept a dependency on it. Anchoring the snapshots under
+a ref was considered and rejected for the same reason — it would make the
+verdict depend more on that lifecycle, not less.
+
+What follows from it:
+
+- **A verdict rests on the corpus and the commits it names.** `unverified`
+  now means a chain from a commit cannot reach the record — the commit is not
+  in this repository's history (rewritten; ndtht's 2026-07-10 rebase is the
+  11 it has), or an earlier record in the run did not rebuild and its content
+  is unknown. Both are facts about the project, and the detail names which.
+- **Snapshot objects are a *recovery* source, never a verification one.**
+  They are read only for a record already found defective, to regenerate its
+  payload. The chain carries on past a defect whenever the snapshot's content
+  is still known by its id — rebuilt, or present as an object — so one
+  defect does not blind the rest of its commit's run.
+- **The `.strip()` repair became checkable.** Restoring the tail and
+  rebuilding either reproduces the recorded id or does not, so `truncated` no
+  longer needs the snapshot object; `stripped?` survives only for records no
+  commit reaches.
+- **`check` exits 1 on a payload defect.** Not on `unverified` (unjudged) or
+  `empty-blind` (a faithful payload of a capture that missed an edit).
+  `replay` is `check` over `--from`/`--to`, kept for its name and exit status.
+- **`extract` rebuilds a pruned snapshot** through the same chain, and only
+  writes it out when the chain reproduces the recorded id.
 
 `empty-blind` has **two causes and one date**, and `check` separates them
 (`corpus.UNTRACKED_CAPTURE_FIX`, which `audits/zerodiff.py` now shares rather
@@ -1084,9 +1128,9 @@ isabelle-build -- -o quick_and_dirty   # extra args to isabelle build
 
 # read the corpus — CORPUS is optional everywhere
 trajectory --help                      # all of them, grouped
-trajectory check                       # regenerate every payload, compare
+trajectory check                       # rebuild every snapshot from its commit
 trajectory repair --apply [--heuristic]
-trajectory replay [--from N] [--to N]
+trajectory replay [--from N] [--to N]  # check, over a range
 trajectory extract N DEST              # materialise attempt N's sources
 trajectory lengths --fit --by-project
 trajectory classify BUILD_ID -v
@@ -1340,7 +1384,7 @@ Fixtures worth knowing about, all in `tests/conftest.py`:
 - **`trajectory`** records five *real* attempts once per session — a tracked
   edit, an untracked theory beside files the allowlist must exclude, a
   mid-run commit, a no-op rebuild, and a prose-only edit. The integrity
-  readers' claim is that regeneration is the ground truth, so they have to be
+  readers' claim is that rebuilding is the ground truth, so they have to be
   tested against genuine payloads over a genuine object store; synthetic
   records would only confirm that the code agrees with itself.
 - **`watchdog`** and **`stub_bin`** run the supervisor against a fake child,
