@@ -9,7 +9,7 @@ that changes what a record contains says so here explicitly, and
 `trajectory check` will tell you whether a corpus written by an older version
 still regenerates.
 
-## [Unreleased]
+## [0.8.1] — 2026-11-30
 
 No record changes; the file format is unchanged.
 
