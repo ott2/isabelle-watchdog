@@ -9,6 +9,36 @@ that changes what a record contains says so here explicitly, and
 `trajectory check` will tell you whether a corpus written by an older version
 still regenerates.
 
+## [Unreleased]
+
+No record changes; the file format is unchanged.
+
+### Fixed
+
+- **One damaged line no longer makes the whole corpus unreadable.** Every
+  reader parsed every line, so a single append cut off by a full disk, a
+  killed process or two writers at once made every `trajectory` command
+  raise. A line that is not a record is now skipped and reported with its
+  line number and byte offset. The records around it are unaffected, and
+  `check` lists such lines and exits 1. A line cut inside a multi-byte
+  character no longer fails the read of the whole file either.
+- **An append can no longer be glued onto a torn line.** The recorder starts
+  a new line if the corpus does not end in one, so a torn append stays one
+  damaged line instead of corrupting the next record as well.
+- **`repair --apply` can no longer delete an attempt recorded while it ran.**
+  It classifies for minutes on a large corpus and then renames a rewritten
+  copy over the original, so a build that finished in that window was lost
+  without any error. It now re-reads the corpus under the writers' lock and
+  refuses if the records have changed. A recorder that was waiting on the
+  lock appends to the new file, not the replaced one. `repair` also keeps any
+  damaged line exactly as it was and in its place.
+
+### Changed
+
+- Appends take an advisory exclusive `flock` on the corpus, and readers a
+  shared one, so a reader never sees half a record that is still being
+  written.
+
 ## [0.8.0] — 2026-11-28
 
 A minor bump: what `trajectory check` reports, and what its verdicts mean,

@@ -591,7 +591,17 @@ def cmd_check(records, repo, args) -> int:
                   "-- `trajectory show` on the flip says which files changed.")
     if lost - counts["empty-blind"]:
         print(f"{lost - counts['empty-blind']} unrecoverable for other reasons.")
-    return 1 if any(counts[k] for k in PAYLOAD_DEFECTS) else 0
+    damaged = getattr(args, "damaged", None) or []
+    if damaged:
+        # Not records, so not numbered among them: the record numbers above
+        # count only lines that parse.  Named by line, which `sed -n Np` reads.
+        print(f"\n{len(damaged)} line(s) of the corpus are not records -- a write was "
+              "cut off or\n  the line was damaged.  The records around them are "
+              "unaffected; the content\n  of these is whatever reached the disk.  "
+              "A corpus in git has its earlier\n  state in `git log -p`:")
+        for l in damaged:
+            print(f"  {l.describe()}")
+    return 1 if damaged or any(counts[k] for k in PAYLOAD_DEFECTS) else 0
 
 
 def _unjudged_causes(verdicts) -> list[str]:
@@ -657,11 +667,33 @@ def cmd_repair(records, repo, args) -> int:
         backup = corpus_path.with_suffix(".jsonl.bak")
         shutil.copy2(corpus_path, backup)
 
+    # Classifying took minutes, and a build may have appended meanwhile.  Under
+    # the writers' lock, read the file again and write only if it still holds
+    # exactly the records repaired: renaming over a newer file would delete
+    # an attempt with no error anywhere.  Writers waiting on the lock notice
+    # the rename and append to the new file (`corpus.append`).
     tmp = corpus_path.with_suffix(".jsonl.new")
-    with open(tmp, "w") as fh:
-        for rec in records:
-            fh.write(json.dumps(rec) + "\n")
-    tmp.replace(corpus_path)
+    with corpus.locked(corpus_path, exclusive=True):
+        current = corpus.lines_unlocked(corpus_path)
+        if ([corpus.record_key(l.record) for l in current if not l.damaged]
+                != [corpus.record_key(r) for r in records]):
+            print(f"\nnot written: {corpus_path} changed while repair ran (a build "
+                  "was\n  recorded?).  Nothing was lost; run `repair --apply` again.",
+                  file=sys.stderr)
+            if backup:
+                backup.unlink(missing_ok=True)
+            return 1
+        repaired = iter(records)
+        with open(tmp, "wb") as fh:
+            for l in current:
+                # A damaged line is kept as it is and where it is: it is not
+                # this command's to judge, and dropping it would destroy the
+                # one copy of whatever reached the disk.
+                if l.damaged:
+                    fh.write(l.raw if l.raw.endswith(b"\n") else l.raw + b"\n")
+                else:
+                    fh.write(json.dumps(next(repaired)).encode() + b"\n")
+        tmp.replace(corpus_path)
 
     print(f"\nwrote {corpus_path}\n  {len(changed)} records repaired")
     if backup:
@@ -1278,7 +1310,11 @@ def main() -> int:
     # itself; hand it the resolved one rather than the None it may have been
     # given.
     args.corpus = str(path)
-    records = corpus.load(path)
+    records, args.damaged = corpus.scan(path)
+    # `check` lists them itself, with its exit status; everyone else is told
+    # once, so no view drops a line silently.
+    if args.cmd not in ("check", "replay"):
+        corpus.warn_damaged(path, args.damaged)
     if not records:
         print(f"no attempts recorded yet ({path} is empty)", file=sys.stderr)
         return 1

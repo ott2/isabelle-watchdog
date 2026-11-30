@@ -72,7 +72,6 @@ shows the notes against their outcomes.
 
 import difflib
 import fnmatch
-import json
 import os
 import re
 import secrets
@@ -918,8 +917,7 @@ def _record(argv, outcome, exit_code, timeout_reason,
     if not BUILDS_JSONL.exists():
         print(f"build-record: creating a new corpus at {BUILDS_JSONL}",
               file=sys.stderr)
-    with open(BUILDS_JSONL, "a") as fh:
-        fh.write(json.dumps(rec) + "\n")
+    corpus.append(BUILDS_JSONL, rec)
 
     # Consume the note only now.  Had the append above raised, the note would
     # stay on disk and attach to the next attempt — a duplicated note is

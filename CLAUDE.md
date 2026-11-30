@@ -691,6 +691,20 @@ One JSON line per attempt. Design commitments, all load-bearing:
   is created: a project with no corpus should not acquire an `instance-id`
   for one. `isabelle-build --where` reports the same thing before the first
   build, which is where it does the most good.
+- **One damaged line costs one record, never the corpus.** `corpus.append`
+  locks (`flock`), starts a new line if the file does not end in one, and
+  re-checks the inode once the lock is granted. `corpus.lines` reads bytes
+  under a shared lock and returns a line that does not parse as a `Line`
+  with `record=None`. Readers skip it and report it, `check` exits 1 on it,
+  and `repair` keeps it as it is and where it is. Before this, any one torn
+  append (ndtht holds 12 MB diffs) made every reader raise. The idea is
+  Riegeli's, from EnvLogger: a reader must be able to step past a bad region
+  and say where it was. No checksum is needed, because JSON that was cut off
+  does not parse, and a payload that parses but is wrong is caught by
+  `check` against its tree id. `repair` rewrites by renaming over the corpus,
+  which is why both the inode re-check and repair's "records unchanged under
+  the lock" test exist: either one alone loses a record that a build appends
+  while repair is running.
 - **Never breaks the build.** Preserve this in any refactor. That includes
   the precondition path: a project that wanted supervision and not a corpus
   is not misconfigured, so this warns and continues.

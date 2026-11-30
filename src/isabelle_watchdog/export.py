@@ -37,7 +37,7 @@ from . import corpus
 
 
 def load(log: Path) -> list[dict]:
-    return [json.loads(l) for l in log.read_text().splitlines() if l.strip()]
+    return corpus.load(log)          # one reader, so one rule for a damaged line
 
 
 def segment(recs: list[dict]):

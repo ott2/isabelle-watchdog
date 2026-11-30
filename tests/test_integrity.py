@@ -23,6 +23,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from isabelle_watchdog import corpus as C
 from isabelle_watchdog import trajectory as T
 
 
@@ -511,6 +512,67 @@ def test_replay_fails_loudly_on_a_payload_that_does_not_apply(corpus, trajectory
     args = SimpleNamespace(start=None, stop=None)
     assert T.cmd_replay(corpus, trajectory.root, args) == 1
     assert "divergent" in capsys.readouterr().out
+
+
+# ------------------------------------------------------------- damaged lines
+
+TORN = b'{"build_id": "torn", "diff": "--- a/X.thy\\n+++ b/X'
+
+
+def _with_a_torn_line(path: Path, records) -> Path:
+    """The corpus, with a cut-off append between its first two records."""
+    lines = [json.dumps(r).encode() + b"\n" for r in records]
+    path.write_bytes(lines[0] + TORN + b"\n" + b"".join(lines[1:]))
+    return path
+
+
+@pytest.mark.slow
+def test_check_fails_on_a_line_that_is_not_a_record_and_names_it(
+        corpus, trajectory, tmp_path, capsys):
+    """The records around it still verify; the line itself is named by its
+    line number, which is what `sed -n Np` reads."""
+    path = _with_a_torn_line(tmp_path / "builds.jsonl", corpus)
+    records, damaged = C.scan(path)
+    assert len(records) == len(corpus)
+    args = SimpleNamespace(start=None, stop=None, damaged=damaged)
+    assert T.cmd_check(records, trajectory.root, args) == 1
+    out = capsys.readouterr().out
+    assert "1 line(s) of the corpus are not records" in out
+    assert "line 2 (byte" in out
+    assert f"{len(corpus)} records:" in out and "sound" in out
+
+
+@pytest.mark.slow
+def test_repair_keeps_a_damaged_line_as_it_was_and_where_it_was(
+        corpus, trajectory, tmp_path):
+    """Dropping it would destroy the one copy of whatever reached the disk."""
+    original = corpus[0]["diff"]
+    corpus[0]["diff"] = original.strip()
+    path = _with_a_torn_line(tmp_path / "builds.jsonl", corpus)
+    records, _ = C.scan(path)
+    args = SimpleNamespace(corpus=str(path), apply=True, heuristic=False,
+                           backup=False)
+    assert T.cmd_repair(records, trajectory.root, args) == 0
+    written, damaged = C.scan(path)
+    assert written[0]["diff"] == original
+    assert [(d.number, d.raw) for d in damaged] == [(2, TORN + b"\n")]
+
+
+@pytest.mark.slow
+def test_repair_does_not_overwrite_a_record_appended_while_it_ran(
+        corpus, trajectory, tmp_path, capsys):
+    """Classifying takes minutes on a real corpus.  Renaming the repaired file
+    over one a build has appended to since would delete that attempt."""
+    corpus[0]["diff"] = corpus[0]["diff"].strip()
+    path = write_corpus(tmp_path / "builds.jsonl", corpus)
+    records, _ = C.scan(path)
+    C.append(path, {"instance_id": "x", "build_id": "late", "outcome": "ok"})
+    before = path.read_bytes()
+    args = SimpleNamespace(corpus=str(path), apply=True, heuristic=False,
+                           backup=False)
+    assert T.cmd_repair(records, trajectory.root, args) == 1
+    assert "changed while repair ran" in capsys.readouterr().err
+    assert path.read_bytes() == before
 
 
 # ------------------------------------------------------------------ extracting

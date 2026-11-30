@@ -9,7 +9,10 @@ different question and looks like a real result.
 """
 from __future__ import annotations
 
+import json
 import os
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -421,6 +424,89 @@ def test_blank_lines_do_not_become_records(tmp_path):
     p = tmp_path / "c.jsonl"
     p.write_text('{"outcome": "ok"}\n\n{"outcome": "fail"}\n\n')
     assert [r["outcome"] for r in corpus.load(p)] == ["ok", "fail"]
+
+
+# A torn append is what a full disk, a killed process or two writers at once
+# leave behind: a prefix of a record, then whatever is written next.
+TORN = b'{"build_id": "2", "diff": "--- a/X.thy\\n+++ b/X.thy\\n@@ -1 +1 @@\\n-lem'
+
+
+def _rec(n):
+    return {"instance_id": "i", "build_id": str(n), "outcome": "ok"}
+
+
+def test_a_torn_line_costs_one_record_not_the_corpus(tmp_path, capsys):
+    """It used to be `json.loads` over every line, so one torn append made
+    every reader raise."""
+    p = tmp_path / "c.jsonl"
+    p.write_bytes(json.dumps(_rec(1)).encode() + b"\n" + TORN + b"\n"
+                  + json.dumps(_rec(3)).encode() + b"\n")
+    assert [r["build_id"] for r in corpus.load(p)] == ["1", "3"]
+    err = capsys.readouterr().err
+    assert "line 2 (byte" in err and "skipped" in err
+
+
+def test_a_line_cut_inside_a_multibyte_character_is_still_one_line(tmp_path):
+    """A text-mode read raised UnicodeDecodeError on the whole file."""
+    p = tmp_path / "c.jsonl"
+    cut = '{"note": "diagnosis: — §'.encode()[:-1]          # half of the §
+    p.write_bytes(cut + b"\n" + json.dumps(_rec(2)).encode() + b"\n")
+    records, damaged = corpus.scan(p)
+    assert [r["build_id"] for r in records] == ["2"]
+    assert [d.number for d in damaged] == [1]
+
+
+def test_an_unterminated_final_line_is_called_cut_off(tmp_path):
+    p = tmp_path / "c.jsonl"
+    p.write_bytes(json.dumps(_rec(1)).encode() + b"\n" + TORN)
+    _, damaged = corpus.scan(p)
+    assert "incomplete final line" in damaged[0].error
+
+
+def test_json_that_is_not_an_object_is_not_a_record(tmp_path):
+    p = tmp_path / "c.jsonl"
+    p.write_text('[1, 2]\n{"outcome": "ok"}\n')
+    records, damaged = corpus.scan(p)
+    assert len(records) == 1 and "list" in damaged[0].error
+
+
+def test_an_append_after_a_torn_line_starts_its_own(tmp_path):
+    """Without the separator the new record is glued onto the torn tail, and
+    one damaged line becomes two damaged records."""
+    p = tmp_path / "c.jsonl"
+    p.write_bytes(json.dumps(_rec(1)).encode() + b"\n" + TORN)
+    corpus.append(p, _rec(3))
+    records, damaged = corpus.scan(p)
+    assert [r["build_id"] for r in records] == ["1", "3"]
+    assert len(damaged) == 1
+    assert damaged[0].raw == TORN + b"\n"        # kept as it was, not rewritten
+
+
+def test_append_creates_a_corpus_and_writes_one_line(tmp_path):
+    p = tmp_path / "c.jsonl"
+    corpus.append(p, _rec(1))
+    corpus.append(p, _rec(2))
+    assert p.read_bytes().count(b"\n") == 2
+    assert [r["build_id"] for r in corpus.load(p)] == ["1", "2"]
+
+
+@pytest.mark.skipif(corpus.fcntl is None, reason="needs flock")
+def test_a_writer_waiting_on_a_replaced_corpus_appends_to_the_new_one(tmp_path):
+    """`repair` renames a new file over the corpus while holding its lock.  A
+    writer that opened the old file and waited would append to a file no
+    longer at this path -- a record lost with no error anywhere."""
+    p = tmp_path / "c.jsonl"
+    corpus.append(p, _rec(1))
+    with corpus.locked(p, exclusive=True):
+        t = threading.Thread(target=corpus.append, args=(p, _rec(2)))
+        t.start()
+        time.sleep(0.3)
+        assert t.is_alive()                  # it opened the old file and is waiting
+        new = tmp_path / "c.jsonl.new"
+        new.write_text(json.dumps(_rec(1)) + "\n")
+        new.replace(p)
+    t.join(5)
+    assert [r["build_id"] for r in corpus.load(p)] == ["1", "2"]
 
 
 # ------------------------------------------------------------------ the writer

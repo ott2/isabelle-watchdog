@@ -36,11 +36,19 @@ genuinely has none.  **A default is a last resort, not a first guess.**
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
+from typing import NamedTuple
+
+try:
+    import fcntl
+except ImportError:                     # not POSIX: appends go unlocked
+    fcntl = None
 
 # The variable the watchdog and build_record already honour.  Reading it here
 # is what makes the reader land where the writer wrote.
@@ -378,10 +386,160 @@ def resolve_repo(given: str | os.PathLike | None = None) -> Path:
 
 # -------------------------------------------------------------------- loading
 
+#
+# One damaged line must cost one record, never the corpus.  The reader used to
+# be `json.loads` over every line, so a single torn append -- a full disk, a
+# killed process, two builds writing at once -- made every reader raise, and
+# the next append glued itself onto the torn tail, turning one damaged record
+# into two.  (The idea is Riegeli's, as EnvLogger uses it: a reader must be able
+# to step past a bad region and say where it was.)  Records are large enough
+# for this to be more than theory: ndtht holds diffs of several megabytes.
+#
+# A torn line needs no checksum to detect: JSON that was cut off does not
+# parse, and a payload that parses but is wrong is `check`'s business, against
+# the record's own tree id.
+
+class Line(NamedTuple):
+    """One non-blank line of a corpus, parsed or not."""
+    number: int                 # 1-based, counting blank lines, as `sed -n Np` does
+    offset: int                 # byte offset of its first byte
+    raw: bytes                  # as stored, newline included when there is one
+    record: "dict | None"       # None when the line is not a record
+    error: "str | None"         # why not
+
+    @property
+    def damaged(self) -> bool:
+        return self.record is None
+
+    def describe(self) -> str:
+        head = self.raw[:60].decode("utf-8", "replace").rstrip("\n")
+        return (f"line {self.number} (byte {self.offset}, {len(self.raw)} bytes): "
+                f"{self.error} -- starts {head!r}")
+
+
+@contextlib.contextmanager
+def locked(path: Path, exclusive: bool):
+    """An advisory lock on the corpus itself, held for the duration.
+
+    Writers append under an exclusive lock and readers read under a shared one,
+    so a reader never sees half of an append in progress -- an incomplete
+    final line is then genuinely torn, not merely early.  On the file itself
+    rather than a sidecar: a `.lock` file would be one more thing in the
+    corpus's own git repository.  Best-effort where `flock` is unavailable."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        yield fd
+    finally:
+        os.close(fd)        # releases the lock
+
+
+def lines(path: Path) -> list[Line]:
+    """Every non-blank line of the corpus, in file order, damaged ones included.
+
+    Read as bytes: a write cut off inside a multi-byte character would make a
+    text-mode read fail on the *whole file*, which is the failure being
+    removed.  Blank lines carry nothing and are skipped, as they always were."""
+    with locked(Path(path), exclusive=False):
+        return lines_unlocked(path)
+
+
+def lines_unlocked(path: Path) -> list[Line]:
+    """`lines`, for a caller already holding the lock.  `flock` belongs to an
+    open file, not a process, so taking the shared lock again from here while
+    this process holds the exclusive one would wait on itself forever."""
+    data = Path(path).read_bytes()
+    out, pos, number = [], 0, 0
+    while pos < len(data):
+        end = data.find(b"\n", pos)
+        stop = len(data) if end < 0 else end + 1
+        raw, number = data[pos:stop], number + 1
+        if raw.strip():
+            out.append(_parse(number, pos, raw, terminated=end >= 0))
+        pos = stop
+    return out
+
+
+def _parse(number: int, offset: int, raw: bytes, terminated: bool) -> Line:
+    try:
+        rec = json.loads(raw)
+    except ValueError as e:              # JSONDecodeError and UnicodeDecodeError
+        why = (f"incomplete final line, no newline ({e.__class__.__name__}) -- "
+               "a write was cut off" if not terminated else
+               f"not JSON ({e})")
+        return Line(number, offset, raw, None, why)
+    if not isinstance(rec, dict):
+        return Line(number, offset, raw, None,
+                    f"JSON, but a {type(rec).__name__}, not a record")
+    return Line(number, offset, raw, rec, None)
+
+
+def scan(path: Path) -> "tuple[list[dict], list[Line]]":
+    """The records, and the lines that are not records."""
+    ls = lines(path)
+    return [l.record for l in ls if not l.damaged], [l for l in ls if l.damaged]
+
+
+def warn_damaged(path: Path, damaged: "list[Line]", shown: int = 10) -> None:
+    """One stderr line per damaged line, so no reader skips one silently."""
+    for l in damaged[:shown]:
+        print(f"corpus: {path} {l.describe()} -- skipped, not a record",
+              file=sys.stderr)
+    if len(damaged) > shown:
+        print(f"corpus: … and {len(damaged) - shown} more damaged lines "
+              "(`trajectory check` lists them all)", file=sys.stderr)
+
+
 def load(path: Path) -> list[dict]:
-    """Records in file order, which is chronological within one instance."""
-    with open(path) as fh:
-        return [json.loads(line) for line in fh if line.strip()]
+    """Records in file order, which is chronological within one instance.
+
+    A line that is not a record is skipped *and reported*; the records either
+    side of it are unaffected."""
+    records, damaged = scan(path)
+    warn_damaged(path, damaged)
+    return records
+
+
+def record_key(rec: dict) -> tuple:
+    """What identifies a record across a rewrite of its payload."""
+    return (rec.get("instance_id"), rec.get("build_id"))
+
+
+def append(path: Path, rec: dict) -> None:
+    """Append one record as one line, so that nothing earlier can damage it.
+
+    Three guards, each against a way an append has gone or could go wrong:
+
+    - **Exclusive lock**, so two builds finishing together cannot interleave
+      and a reader holding the shared one never sees half a line.
+    - **Start a new line if the file does not end in one.**  A torn earlier
+      append then stays one damaged line instead of absorbing this record.
+    - **Re-check the file after the lock is granted.**  `repair` replaces the
+      corpus by renaming a new file over it; a writer that opened the old one
+      and waited on its lock would otherwise append to a file no longer at
+      this path, and the record would be lost with no error anywhere."""
+    data = (json.dumps(rec) + "\n").encode()
+    while True:
+        fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o644)
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            st = os.fstat(fd)
+            try:
+                now = os.stat(path)
+            except FileNotFoundError:
+                continue
+            if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
+                continue                 # replaced while we waited: use the new one
+            sep = (b"\n" if st.st_size and os.pread(fd, 1, st.st_size - 1) != b"\n"
+                   else b"")
+            view = memoryview(sep + data)
+            while view:                  # os.write may write less than asked
+                view = view[os.write(fd, view):]
+            return
+        finally:
+            os.close(fd)
 
 
 # ------------------------------------------------------------------ the writer
