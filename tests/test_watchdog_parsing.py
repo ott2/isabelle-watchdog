@@ -403,6 +403,86 @@ def test_success_prints_no_log_path(capsys, tmp_path):
     assert "log:" not in out
 
 
+# Issue #11, as Isabelle printed it: an ancestor two levels up changed, so
+# the run rebuilt `Nondeterministic_Time_Hierarchy` before reaching the
+# target.  Lines in the shape of a real `-v` log.
+ANCESTOR_REBUILD = [
+    "Session AFP/Nondeterministic_Time_Hierarchy",
+    "Session Unsorted/Oracle_Check_NTH",
+    "Building Nondeterministic_Time_Hierarchy ...",
+    "Nondeterministic_Time_Hierarchy: theory Nondeterministic_Time_Hierarchy.A 100%",
+    "Timing Nondeterministic_Time_Hierarchy (8 threads, 115.204s elapsed time, "
+    "430.100s cpu time, 38.204s GC time, factor 3.73)",
+    "Finished Nondeterministic_Time_Hierarchy (0:01:58 elapsed time, "
+    "0:07:10 cpu time, factor 3.64)",
+    "Running Oracle_Check_NTH ...",
+    "Oracle_Check_NTH: theory Oracle_Check_NTH.Oracle_Check_NTH 100%",
+    "Timing Oracle_Check_NTH (8 threads, 1.912s elapsed time, 2.104s cpu time, "
+    "0.100s GC time, factor 1.10)",
+    "Finished Oracle_Check_NTH (0:00:02 elapsed time, 0:00:02 cpu time, factor 1.05)",
+    "Finished at Fri Nov 14 22:47:12 GMT 2026",
+    "0:02:09 elapsed time, 0:07:12 cpu time, factor 3.35",
+]
+BUILT = [("Nondeterministic_Time_Hierarchy", "dependency", 4.1),
+         ("Oracle_Check_NTH", "target", 122.3)]
+
+
+def test_an_ancestor_rebuild_is_timed_as_the_whole_build(capsys, tmp_path):
+    """It printed the last `Timing` line -- the target's own 2s -- for a
+    two-minute build, which beside the next up-to-date build's 2s said the
+    ancestor had never been rebuilt (#11)."""
+    W._print_summary_ok(ANCESTOR_REBUILD, tmp_path / "b.log", BUILT, True, 130.0)
+    out = capsys.readouterr().out.strip()
+    assert out.startswith("OK  2 theories  2:09 elapsed  7:12 cpu")
+    assert out.endswith("(built: Nondeterministic_Time_Hierarchy 1:58, "
+                        "Oracle_Check_NTH 2s)")
+
+
+def test_names_every_session_even_when_roles_are_unknown(capsys, tmp_path):
+    """Under `-b` the role is null; nothing here asks which was the target,
+    so the line does not change."""
+    built = [(n, None, t) for n, _, t in BUILT]
+    W._print_summary_ok(ANCESTOR_REBUILD, tmp_path / "b.log", built, True)
+    assert "(built: Nondeterministic_Time_Hierarchy 1:58, Oracle_Check_NTH 2s)" \
+        in capsys.readouterr().out
+
+
+def test_one_session_keeps_the_plain_line(capsys, tmp_path):
+    lines = ["Session Unsorted/Probe", "Running Probe ...",
+             "Probe: theory Probe.Probe_A 100%",
+             "Timing Probe (8 threads, 1.912s elapsed time, 2.104s cpu time, "
+             "0.1s GC time, factor 1.10)",
+             "Finished Probe (0:00:02 elapsed time, 0:00:02 cpu time, factor 1.05)",
+             "0:00:09 elapsed time, 0:00:02 cpu time, factor 0.22"]
+    W._print_summary_ok(lines, tmp_path / "b.log", [("Probe", "target", 3.0)], True)
+    assert capsys.readouterr().out.strip() == "OK  1 theories  9s elapsed  2s cpu"
+
+
+def test_nothing_rebuilt_says_up_to_date_rather_than_a_time(capsys, tmp_path):
+    """Its seconds are Isabelle starting up and checking heaps; printed as
+    `elapsed` they read as a build."""
+    lines = ["Session AFP/Nondeterministic_Time_Hierarchy",
+             "Finished at Fri Nov 14 22:49:39 GMT 2026",
+             "0:00:02 elapsed time, 0:00:01 cpu time, factor 0.50"]
+    W._print_summary_ok(lines, tmp_path / "b.log", [], True, 4.4)
+    assert capsys.readouterr().out.strip() == \
+        "OK  up to date: no session needed rebuilding"
+
+
+def test_without_the_plan_nothing_is_claimed_about_rebuilding(capsys, tmp_path):
+    """No `Session` lines (a bare watchdog run without `-v`): an empty
+    session list is then "the output never said", not "up to date"."""
+    W._print_summary_ok(["Probe: theory Probe.Probe_A 100%"], tmp_path / "b.log",
+                        [], False, 3.4)
+    assert capsys.readouterr().out.strip() == "OK  1 theories  3s elapsed"
+
+
+@pytest.mark.parametrize("secs,want", [(2, "2s"), (59.6, "1:00"), (118, "1:58"),
+                                       (3723, "1:02:03")])
+def test_durations_read_at_a_glance(secs, want):
+    assert W._duration(secs) == want
+
+
 # ------------------------------------------------------------------- odds and ends
 
 def test_ansi_escapes_are_stripped_before_matching():

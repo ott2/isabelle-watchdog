@@ -93,6 +93,21 @@ def test_a_green_build_is_recorded_and_its_exit_code_passed_through(watchdog):
     assert rec["error_loci"] is None
 
 
+def test_the_ok_line_names_the_sessions_a_green_build_went_on(watchdog):
+    """Through the supervisor, so the arguments `_print_summary_ok` needs are
+    the ones `supervise` actually has (#11)."""
+    run = watchdog("sh", "-c", plan("Dep", "Probe") + (
+        'echo "Building Dep ..."; '
+        'echo "Finished Dep (0:01:58 elapsed time, 0:07:10 cpu time)"; '
+        'echo "Running Probe ..."; '
+        'echo "Probe: theory Probe.Probe_A 100%"; '
+        'echo "Finished Probe (0:00:02 elapsed time, 0:00:02 cpu time)"; '
+        'echo "0:02:09 elapsed time, 0:07:12 cpu time, factor 3.35"'))
+    assert run.code == 0, run
+    assert "OK  1 theories  2:09 elapsed  7:12 cpu  (built: Dep 1:58, Probe 2s)" \
+        in run.out
+
+
 def test_the_childs_exit_code_survives(watchdog):
     """Not normalised to 1: a caller distinguishing Isabelle's exit codes
     must still be able to."""

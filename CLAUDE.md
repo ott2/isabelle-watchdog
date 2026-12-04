@@ -1483,14 +1483,22 @@ backup and sharing story from the tools.
   *timeouts* carrying `sessions` to distinguish the confound from the signal,
   not merely a corpus in which the key appears. Same standing as
   `contention`, which no reader consumes either.
-- **`Finished X (...)` is deliberately unparsed.** Isabelle prints
-  `Finished Dep_A (0:00:05 elapsed time, 0:00:04 cpu time, factor 0.75)`,
-  which is richer than the `started_s` the recorder keeps — and useless for
-  the case the field exists for, because a timeout kills mid-session and the
-  session that ate the budget never prints it. `started_s` is what survives a
-  kill. Recorded here so the option is not rediscovered and re-litigated;
-  it becomes worth having only if a question about *finished* builds needs
-  per-session durations, which none currently does.
+- **`Finished X (...)` is parsed for display only, not recorded.** Isabelle
+  prints `Finished Dep_A (0:00:05 elapsed time, 0:00:04 cpu time, factor
+  0.75)`, which is richer than the `started_s` the recorder keeps, and
+  useless for the case the field exists for: a timeout kills mid-session, and
+  the session that used up the budget never prints it. `started_s` is what
+  survives a kill. A *finished* build did need per-session durations, in the
+  end, for the `OK` line (#11). That line used to print the last session's
+  `Timing` as the build's time. After an ancestor rebuild, that was the
+  target's own 2 s for a two-minute run, and beside the next build's
+  up-to-date 2 s it read as "the ancestor was never rebuilt". So
+  `_print_summary_ok` now takes the time from Isabelle's closing total and
+  names every session with its `Finished` time when there was more than one.
+  It names all of them rather than writing "also built" beside a target,
+  because there is no target (the same refusal as everywhere else in this
+  file). Recording the durations is still not worth a field: the record's
+  `elapsed_s` is already the whole run's.
 - `legacy_convert.py` was a one-shot migration off the git-chain
   prototype; kept as a record of how the initial dataset was produced, not on
   any live path.

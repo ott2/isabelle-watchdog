@@ -9,6 +9,25 @@ that changes what a record contains says so here explicitly, and
 `trajectory check` will tell you whether a corpus written by an older version
 still regenerates.
 
+## [Unreleased]
+
+### Fixed
+
+- **The `OK` line reports what the build cost, not what its last session
+  cost** (#11). It took its time from the last per-session `Timing` line,
+  which is the target's own. A run that first rebuilt an ancestor for two
+  minutes printed `OK  92 theories  2s elapsed  2s cpu`, which read as if
+  the ancestor had never been rebuilt. It now uses Isabelle's closing total,
+  and when more than one session was built it names each one with its time:
+
+      OK  92 theories  2:09 elapsed  7:12 cpu  (built: Nondeterministic_Time_Hierarchy 1:58, Oracle_Check_NTH 2s)
+
+  When the build plan shows that nothing needed rebuilding, it says
+  `OK  up to date: no session needed rebuilding` instead of a time that looks
+  like a build. Single-session builds keep the plain line, now timed by the
+  whole run, Isabelle's startup included. Times of a minute or more print
+  as `M:SS`.
+
 ## [0.8.1] — 2026-11-30
 
 No record changes; the file format is unchanged.

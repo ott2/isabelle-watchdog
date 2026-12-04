@@ -172,7 +172,14 @@ TIMING_RE = re.compile(
     r"^Timing\s+(\S+)\s+\((\d+)\s+threads?,\s+"
     r"([\d.]+)s\s+elapsed.*?([\d.]+)s\s+cpu"
 )
-TOTAL_ELAPSED_RE = re.compile(r"^(\d+):(\d\d):(\d\d) elapsed time")
+# Isabelle's own total for the whole run -- every session it built, plus its
+# startup -- printed last.  This, not any one `Timing` line, is what the build
+# cost: those are per session, and the target is always the last of them.
+TOTAL_ELAPSED_RE = re.compile(
+    r"^(\d+):(\d\d):(\d\d) elapsed time(?:,\s+(\d+):(\d\d):(\d\d) cpu time)?")
+# One per session elaborated, when it completes.  `Finished at <date>` is the
+# whole build's closing line, and is excluded by the `(` after the name.
+FINISHED_RE = re.compile(r"^Finished\s+(\S+)\s+\((\d+):(\d\d):(\d\d) elapsed time")
 THEORY_DONE_RE = re.compile(r":\s+theory\s+\S+\s+100%")
 ERROR_RE = re.compile(r"^\*\*\*\s+(.*)")
 # Each Isabelle error block closes with a location marker of the form
@@ -1511,7 +1518,8 @@ def main() -> int:
                                log_path, battery, contention_rec, elapsed_s,
                                cpu_window, sessions_built)
     elif outcome == "ok":
-        _print_summary_ok(lines, log_path)
+        _print_summary_ok(lines, log_path, sessions_built, plan_seen,
+                          elapsed_s)
     else:
         _print_summary_fail(err_lines, log_path)
 
@@ -1918,28 +1926,80 @@ def _log_line(log_path: Path, lines: list[str],
     return f"log: {log_path}"
 
 
-def _print_summary_ok(lines: list[str], log_path: Path) -> None:
+def _duration(secs: float) -> str:
+    """`2s`, `1:58`, `1:02:03` -- the shape a reader compares at a glance."""
+    secs = int(round(secs))
+    if secs < 60:
+        return f"{secs}s"
+    h, rem = divmod(secs, 3600)
+    m, sec = divmod(rem, 60)
+    return f"{h}:{m:02d}:{sec:02d}" if h else f"{m}:{sec:02d}"
+
+
+def _hms(m: "re.Match", first: int) -> int:
+    return (int(m.group(first)) * 3600 + int(m.group(first + 1)) * 60
+            + int(m.group(first + 2)))
+
+
+def _print_summary_ok(lines: list[str], log_path: Path,
+                      sessions_built: "list[tuple[str, str | None, float]] | None" = None,
+                      plan_seen: bool = False,
+                      elapsed_s: "float | None" = None) -> None:
+    """One line saying what the build cost and, when it was more than one
+    session, which sessions it went on.
+
+    It used to take its time from the *last* `Timing` line, which is the
+    last session's own -- always the target, since everything else is its
+    ancestor.  After an ancestor two levels up changed, a two-minute rebuild
+    printed `OK  92 theories  2s elapsed`, and beside the following
+    up-to-date build's `2s` it read as "the ancestor was never rebuilt"
+    (#11).  The total is Isabelle's closing line; failing that, the
+    watchdog's own clock.
+
+    Sessions are all named, not "also built" beside a target: the watchdog
+    has no target (`_budget_note`), and under `-b` cannot tell which
+    session the operator asked for.  Durations come from Isabelle's
+    `Finished` lines, which are display here and nothing more -- the record
+    keeps `sessions[].started_s`, the half that survives a kill."""
+    sessions_built = sessions_built or []
     n_theories = sum(1 for l in lines if THEORY_DONE_RE.search(l))
-    elapsed = cpu = ""
+    finished: dict[str, int] = {}
+    elapsed = cpu = None
+    timings = []
     for l in lines:
-        m = TIMING_RE.match(l)
-        if m:
-            elapsed = f"{float(m.group(3)):.0f}s elapsed"
-            cpu = f"{float(m.group(4)):.0f}s cpu"
-    # Fallback: parse total elapsed from "H:MM:SS elapsed time" line
-    if not elapsed:
-        for l in lines:
-            m = TOTAL_ELAPSED_RE.match(l)
-            if m:
-                secs = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
-                elapsed = f"{secs}s elapsed"
+        if m := FINISHED_RE.match(l):
+            finished[m.group(1)] = _hms(m, 2)
+        elif m := TOTAL_ELAPSED_RE.match(l):
+            elapsed = _hms(m, 1)
+            cpu = _hms(m, 4) if m.group(4) else None
+        elif m := TIMING_RE.match(l):
+            timings.append((float(m.group(3)), float(m.group(4))))
+    if elapsed is None and len(timings) == 1:
+        elapsed, cpu = timings[0]          # one session: its own is the build's
+    if elapsed is None and elapsed_s is not None:
+        elapsed = elapsed_s
+
+    built = [n for n, _, _ in sessions_built]
+    built += [n for n in finished if n not in built]
+
+    # The plan was printed and nothing was elaborated: nothing was built, so
+    # there is no build time to report -- the seconds are Isabelle starting
+    # up and checking heaps, and printed as `elapsed` they read as a build.
+    if plan_seen and not built:
+        print("OK  up to date: no session needed rebuilding")
+        return
+
     parts = ["OK"]
     if n_theories:
         parts.append(f"{n_theories} theories")
-    if elapsed:
-        parts.append(elapsed)
-    if cpu:
-        parts.append(cpu)
+    if elapsed is not None:
+        parts.append(f"{_duration(elapsed)} elapsed")
+    if cpu is not None:
+        parts.append(f"{_duration(cpu)} cpu")
+    if len(built) > 1:
+        parts.append("(built: " + ", ".join(
+            f"{n} {_duration(finished[n])}" if n in finished else n
+            for n in built) + ")")
     # No `log:` line on success — the log path matters only for
     # diagnosis, and printing it after `OK` invites the eye to look
     # for something to do.
