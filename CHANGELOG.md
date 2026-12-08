@@ -9,7 +9,7 @@ that changes what a record contains says so here explicitly, and
 `trajectory check` will tell you whether a corpus written by an older version
 still regenerates.
 
-## [Unreleased]
+## [0.8.2] — 2026-12-08
 
 ### Fixed
 
